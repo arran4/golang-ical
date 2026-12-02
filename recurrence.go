@@ -325,6 +325,15 @@ func parseWeekdayNum(s string) (WeekdayNum, error) {
 		return WeekdayNum{}, fmt.Errorf("invalid ordinal in BYDAY value %q: %w", s, err)
 	}
 
+	// RFC 5545 Section 3.3.10: weekdaynum = [[plus / minus] ordwk] weekday
+	// with ordwk = 1*2DIGIT ;1 to 53. The ordinal must therefore be a non-zero
+	// value in the range -53..-1 or 1..53. A zero ordinal is not representable
+	// by the grammar and is also indistinguishable from "no ordinal" here
+	// (OrdWeek == 0), so reject it explicitly.
+	if ord == 0 || ord < -53 || ord > 53 {
+		return WeekdayNum{}, fmt.Errorf("ordinal out of range in BYDAY value %q: must be non-zero and between -53 and 53", s)
+	}
+
 	return WeekdayNum{OrdWeek: ord, Day: day}, nil
 }
 
