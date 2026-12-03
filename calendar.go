@@ -547,7 +547,7 @@ func (cp ComponentProperty) Multiple(c Component) bool {
 }
 
 func ComponentPropertyExtended(s string) ComponentProperty {
-	return ComponentProperty("X-" + strings.TrimPrefix("X-", s))
+	return ComponentProperty("X-" + strings.TrimPrefix(s, "X-"))
 }
 
 // Property enumerates the iCalendar property names defined primarily in RFC 5545

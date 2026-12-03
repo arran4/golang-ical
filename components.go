@@ -335,9 +335,9 @@ func (cb *ComponentBase) getTimeProp(componentProperty ComponentProperty, expect
 	}
 
 	if cb.timezoneMapper != nil {
-		return parseTimeValue(timeProp.BaseProperty.Value, timeProp.ICalParameters, expectAllDay, cb.timezoneMapper)
+		return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, cb.timezoneMapper)
 	}
-	return parseTimeValue(timeProp.BaseProperty.Value, timeProp.ICalParameters, expectAllDay)
+	return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay)
 }
 
 // parseTimeValue parses a single iCal time value string with the given parameters.
@@ -574,7 +574,7 @@ func (cb *ComponentBase) setPriority(p int, params ...PropertyParameter) {
 }
 
 func (cb *ComponentBase) setResources(r string, params ...PropertyParameter) {
-	cb.SetProperty(ComponentPropertyResources, r, params...)
+	cb.SetProperty(ComponentPropertyResources, ToText(r), params...)
 }
 
 // AddAttendee appends an ATTENDEE property (RFC 5545 section 3.8.4.1)
@@ -638,7 +638,7 @@ func (cb *ComponentBase) AddComment(s string, params ...PropertyParameter) {
 // AddCategory adds a CATEGORIES property which can be repeated to
 // classify the component (RFC 5545 section 3.8.1.2).
 func (cb *ComponentBase) AddCategory(s string, params ...PropertyParameter) {
-	cb.AddProperty(ComponentPropertyCategories, s, params...)
+	cb.AddProperty(ComponentPropertyCategories, ToText(s), params...)
 }
 
 type Attendee struct {
