@@ -130,4 +130,11 @@ var (
 	ErrAmbiguousParameter = errors.New("ambiguous parameter")
 	// ErrInvalidValueType reports a malformed or empty VALUE parameter declaration.
 	ErrInvalidValueType = errors.New("invalid VALUE parameter")
+
+	// ErrUnknownCalendarProperty reports an unrecognized calendar-level property.
+	ErrUnknownCalendarProperty = errors.New("unknown calendar property")
+	// ErrUnknownComponentProperty reports an unrecognized component-level property.
+	ErrUnknownComponentProperty = errors.New("unknown component property")
+	// ErrUnknownComponent reports an unrecognized component type.
+	ErrUnknownComponent = errors.New("unknown component")
 )

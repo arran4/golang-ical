@@ -1323,12 +1323,44 @@ func DefaultUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty,
 }
 
 // StrictUnknownComponentHandler rejects unknown component names unless they are
-// experimental X- components.
+// experimental X- components (ASCII case-insensitive).
 func StrictUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
-	if !strings.HasPrefix(startLine.Value, "X-") {
-		return nil, fmt.Errorf("unknown component %q", startLine.Value)
+	if !hasASCIITokenPrefix(startLine.Value, "X-") {
+		return nil, NewMalformedError(cs.line, -1, fmt.Errorf("%w %q", ErrUnknownComponent, startLine.Value))
 	}
 	return DefaultUnknownComponentHandler(cs, startLine, opts...)
+}
+
+// ConsumeUnknownComponent reads and discards lines up to the balanced END line
+// matching startLine so the stream remains aligned.
+func ConsumeUnknownComponent(cs *CalendarStream, startLine *BaseProperty, opts ...any) error {
+	_, err := parseComponentWithHandler(cs, startLine, opts...)
+	return err
+}
+
+// SkipUnknownComponentHandler consumes an unknown component and omits it from
+// the parsed component slice while preserving stream alignment.
+func SkipUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	if err := ConsumeUnknownComponent(cs, startLine, opts...); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// StrictUnknownComponentPropertyHandler rejects unrecognized component
+// properties unless they are experimental X- extensions (ASCII case-insensitive).
+func StrictUnknownComponentPropertyHandler(cb *ComponentBase, cl *BaseProperty) error {
+	if !hasASCIITokenPrefix(cl.IANAToken, "X-") {
+		return fmt.Errorf("%w %q", ErrUnknownComponentProperty, cl.IANAToken)
+	}
+	cb.Properties = append(cb.Properties, IANAProperty{*cl})
+	return nil
+}
+
+// SkipUnknownComponentPropertyHandler skips unrecognized component properties
+// using ErrPropertySkipped.
+func SkipUnknownComponentPropertyHandler(_ *ComponentBase, _ *BaseProperty) error {
+	return ErrPropertySkipped
 }
 
 func (general *GeneralComponent) Serialize(serialConfig *SerializationConfiguration) string {
@@ -1372,7 +1404,7 @@ func generalParseComponentWithHandler(cs *CalendarStream, startLine *BasePropert
 		return nil, ErrNilStartLine
 	}
 	var co Component
-	switch ComponentType(startLine.Value) {
+	switch ComponentType(upperASCIIToken(startLine.Value)) {
 	case ComponentVCalendar:
 		return nil, ErrVCalendarNotWhereExpected
 	case ComponentVEvent:
@@ -1424,7 +1456,20 @@ func generalParseComponentWithHandler(cs *CalendarStream, startLine *BasePropert
 		}
 		co = &Daylight{ComponentBase: r}
 	default:
-		return cfg.unknownComponentHandler(cs, startLine, cfg.childOptions...)
+		prevLine := cs.line
+		co, err := cfg.unknownComponentHandler(cs, startLine, cfg.childOptions...)
+		if err != nil {
+			if errors.Is(err, ErrPropertySkipped) {
+				if cs.line == prevLine {
+					if cerr := ConsumeUnknownComponent(cs, startLine, cfg.childOptions...); cerr != nil {
+						return nil, cerr
+					}
+				}
+				return nil, nil
+			}
+			return nil, err
+		}
+		return co, nil
 	}
 	return co, nil
 }
@@ -1702,14 +1747,12 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			continue
 		}
 		lastLine = lineNo
-		switch line.IANAToken {
+		switch upperASCIIToken(line.IANAToken) {
 		case "END":
-			switch line.Value {
-			case startLine.Value:
+			if equalASCIIToken(line.Value, startLine.Value) {
 				return cb, nil
-			default:
-				return cb, NewMalformedError(lineNo, -1, ErrUnbalancedEnd)
 			}
+			return cb, NewMalformedError(lineNo, -1, ErrUnbalancedEnd)
 		case "BEGIN":
 			co, err := generalParseComponentWithHandler(cs, line, cfg.childOptions...)
 			if err != nil {
@@ -1733,7 +1776,9 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			string(ComponentPropertyDue), string(ComponentPropertyPercentComplete), string(ComponentPropertyTzid),
 			string(ComponentPropertyComment), string(ComponentPropertyRelatedTo), string(ComponentPropertyMethod),
 			string(ComponentPropertyRecurrenceId), string(ComponentPropertyDuration), string(ComponentPropertyContact),
-			string(ComponentPropertyRequestStatus):
+			string(ComponentPropertyRequestStatus), string(ComponentPropertyRepeat), string(ComponentPropertyTzname),
+			string(ComponentPropertyTzoffsetfrom), string(ComponentPropertyTzoffsetto), string(ComponentPropertyTzurl),
+			string(ComponentPropertyImage):
 			if err := DefaultUnknownComponentPropertyHandler(&cb, line); err != nil {
 				return cb, err
 			}
@@ -1742,7 +1787,7 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 				if errors.Is(err, ErrPropertySkipped) {
 					continue
 				}
-				return cb, fmt.Errorf("parsing component property %d: %w", lineNo, err)
+				return cb, NewMalformedError(lineNo, -1, fmt.Errorf("%w: %w", ErrParsingComponentProperty, err))
 			}
 		}
 	}
