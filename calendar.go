@@ -617,8 +617,10 @@ func (cal *Calendar) SetDescription(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyDescription, s, params...)
 }
 
+// SetLastModified writes the timestamp in UTC (RFC 5545 section 3.8.7.3 and RFC 7986 section 5.4).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cal *Calendar) SetLastModified(t time.Time, params ...PropertyParameter) {
-	cal.setProperty(PropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), params...)
+	cal.setProperty(PropertyLastModified, t.UTC().Format(icalTimestampFormatUTC), params...)
 }
 
 func (cal *Calendar) SetRefreshInterval(s string, params ...PropertyParameter) {
