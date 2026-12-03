@@ -1532,9 +1532,25 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			if co != nil {
 				cb.Components = append(cb.Components, co)
 			}
+		// Keep recognised properties separate from the fallback path so callers
+		// can opt into stricter handling without changing permissive parsing.
+		case string(ComponentPropertyUniqueId), string(ComponentPropertyDtstamp), string(ComponentPropertyOrganizer),
+			string(ComponentPropertyAttendee), string(ComponentPropertyAttach), string(ComponentPropertyDescription),
+			string(ComponentPropertyCategories), string(ComponentPropertyClass), string(ComponentPropertyColor),
+			string(ComponentPropertyCreated), string(ComponentPropertySummary), string(ComponentPropertyDtStart),
+			string(ComponentPropertyDtEnd), string(ComponentPropertyLocation), string(ComponentPropertyStatus),
+			string(ComponentPropertyFreebusy), string(ComponentPropertyLastModified), string(ComponentPropertyUrl),
+			string(ComponentPropertyGeo), string(ComponentPropertyTransp), string(ComponentPropertySequence),
+			string(ComponentPropertyExdate), string(ComponentPropertyExrule), string(ComponentPropertyRdate),
+			string(ComponentPropertyRrule), string(ComponentPropertyAction), string(ComponentPropertyTrigger),
+			string(ComponentPropertyPriority), string(ComponentPropertyResources), string(ComponentPropertyCompleted),
+			string(ComponentPropertyDue), string(ComponentPropertyPercentComplete), string(ComponentPropertyTzid),
+			string(ComponentPropertyComment), string(ComponentPropertyRelatedTo), string(ComponentPropertyMethod),
+			string(ComponentPropertyRecurrenceId), string(ComponentPropertyDuration), string(ComponentPropertyContact),
+			string(ComponentPropertyRequestStatus):
+			cb.Properties = append(cb.Properties, IANAProperty{*line})
 		default:
-			// Unrecognised property names are retained verbatim as IANA properties
-			// so non-standard extensions survive round-trip parsing and serialization.
+			// Preserve unknown properties by default for compatibility.
 			cb.Properties = append(cb.Properties, IANAProperty{*line})
 		}
 	}
