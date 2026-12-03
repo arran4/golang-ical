@@ -25,7 +25,15 @@ This repository (`github.com/arran4/golang-ical`) is a text-oriented iCalendar (
 - Prefer exported fields on small value types (`Duration`, `EventInterval`, `CivilDate`, `FloatingDateTime`, `UTCDateTime`, `ZonedDateTime`, `ExplicitPeriod`, `DurationPeriod`) and small capability interfaces/callbacks (`TemporalValue`, `RecurrenceDateValue`, `PeriodValue`, `InvalidCharHandler`, `ParameterValueCodec`, `RecurrenceEvaluator`) over deep inheritance hierarchies.
 - Keep TEXT-list (`CATEGORIES`, `RESOURCES`) escaping distinct so comma-separated values round-trip cleanly (`#165`).
 
-## 4. Verification Before Pushing
+## 4. Review, Compatibility & Testing Discipline
+
+- **Check downstream usage & related PRs**: Before altering public types, error behavior, defaults, or parsing/serialization conventions, inspect known downstream consumers and related open/merged PRs/issues for real-world expectations.
+- **Identify irreversible transformations**: Explicitly distinguish lossless round-trip paths from lossy normalization (such as line unfolding, parameter sorting, control stripping/replacement, or TZID mapping) and guard strict sanitization behind explicit options or `SerializeTo` error paths.
+- **Verify parsing and serialization together**: Changes to escaping, parameter codecs, `VALUE`/`TZID` resolution, or `RRULE`/`RDATE`/`EXDATE` formatting must be tested as parse+serialize round trips in addition to unit checks.
+- **Regression tests from contributor requirements**: Derive regression tests directly from reported issue/PR requirements, edge cases, and real-world calendar fixtures, not only the proposed implementation details.
+- **Disclose changes and limitations**: Document any unavoidable compatibility differences, behavioral nuances, or remaining limitations in release notes, docs, or PR summaries.
+
+## 5. Verification Before Pushing
 
 Run these checks locally before submitting changes:
 

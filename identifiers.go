@@ -103,6 +103,59 @@ func (w Weekday) Matches(value string) bool {
 // target identifier.
 type IdentifierMatcher func(candidate, target string) bool
 
+// IdentifierMatchers is an ordered list of IdentifierMatcher stages.
+// Matching evaluates each stage across all candidates before falling back to
+// later stages.
+type IdentifierMatchers []IdentifierMatcher
+
+// OrderedIdentifierMatchers constructs an ordered multi-stage matcher sequence.
+func OrderedIdentifierMatchers(matchers ...IdentifierMatcher) IdentifierMatchers {
+	out := make(IdentifierMatchers, 0, len(matchers))
+	for _, m := range matchers {
+		if m != nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+var (
+	defaultFirstMatchStages = IdentifierMatchers{ExactIdentifierMatch, ASCIIIdentifierMatch}
+	defaultAllMatchStages   = IdentifierMatchers{ASCIIIdentifierMatch}
+)
+
+func findFirstMatchingIndex[T any](items []T, token func(T) string, target string, stages IdentifierMatchers) int {
+	for _, m := range stages {
+		if m == nil {
+			continue
+		}
+		for i := range items {
+			if m(token(items[i]), target) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findAllMatchingIndices[T any](items []T, token func(T) string, target string, stages IdentifierMatchers) []int {
+	for _, m := range stages {
+		if m == nil {
+			continue
+		}
+		var indices []int
+		for i := range items {
+			if m(token(items[i]), target) {
+				indices = append(indices, i)
+			}
+		}
+		if len(indices) > 0 {
+			return indices
+		}
+	}
+	return nil
+}
+
 // ExactIdentifierMatch compares identifiers byte-for-byte with exact casing.
 func ExactIdentifierMatch(candidate, target string) bool {
 	return candidate == target

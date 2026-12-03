@@ -89,13 +89,25 @@ func ExampleComponentBase_GetRDateValues() {
 func ExampleWithStandardsSerialization() {
 	cal := ics.NewCalendar()
 	ev := cal.AddEvent("std-1")
-	ev.SetSummary("Planning\x00\r\nSession")
+	ev.SetSummary("Planning\r\nSession")
 	ev.AddAttendee("alex@example.com", ics.WithCN("O\"Brien, Alex\nEng"))
 
-	out := cal.Serialize(ics.WithStandardsSerialization())
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf, ics.WithStandardsSerialization()); err != nil {
+		panic(err)
+	}
+	out := buf.String()
 	fmt.Println(strings.Contains(out, `SUMMARY:Planning\nSession`))
 	fmt.Println(strings.Contains(out, `CN="O^'Brien, Alex^nEng"`))
+
+	// Disallowed control characters are rejected under WithStandardsSerialization:
+	bad := ics.NewCalendar()
+	bad.AddEvent("std-bad").SetSummary("Bad\x00Control")
+	buf.Reset()
+	err := bad.SerializeTo(&buf, ics.WithStandardsSerialization())
+	fmt.Println(err != nil)
 	// Output:
+	// true
 	// true
 	// true
 }
@@ -114,4 +126,111 @@ func ExampleRecurrenceRule_StringForStart() {
 	fmt.Println(formatted)
 	// Output:
 	// FREQ=DAILY;UNTIL=20260301T010000Z
+}
+
+func Example_historicalPreservation() {
+	cal := ics.NewCalendar()
+	ev := cal.AddEvent("legacy-1")
+	ev.SetSummary("Draft\x00Note")
+
+	// Default Serialize preserves historical raw bytes without stripping controls.
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf); err != nil {
+		panic(err)
+	}
+	fmt.Println(strings.Contains(buf.String(), "SUMMARY:Draft\x00Note"))
+	// Output:
+	// true
+}
+
+func ExampleWithInvalidCharHandler_strip() {
+	cal := ics.NewCalendar()
+	ev := cal.AddEvent("strip-1")
+	ev.SetSummary("Note\x00Here")
+
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf, ics.WithInvalidCharHandler(ics.StripInvalidChars), ics.WithNewLineWindows); err != nil {
+		panic(err)
+	}
+	fmt.Println(strings.Contains(buf.String(), "SUMMARY:NoteHere\r\n"))
+	// Output:
+	// true
+}
+
+func ExampleWithInvalidCharHandler_replace() {
+	cal := ics.NewCalendar()
+	ev := cal.AddEvent("replace-1")
+	ev.SetSummary("A\x00B")
+
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf, ics.WithInvalidCharHandler(ics.ReplaceInvalidChars("?")), ics.WithNewLineWindows); err != nil {
+		panic(err)
+	}
+	fmt.Println(strings.Contains(buf.String(), "SUMMARY:A?B\r\n"))
+	// Output:
+	// true
+}
+
+func ExampleWithNormalizeLineBreaks() {
+	escaped, err := ics.ToTextWithOptions("Line1\r\nLine2\rLine3", ics.WithNormalizeLineBreaks(true))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(escaped)
+	// Output:
+	// Line1\nLine2\nLine3
+}
+
+func ExampleWithRFC6868Parameters() {
+	cal := ics.NewCalendar()
+	ev := cal.AddEvent("rfc6868-1")
+	ev.SetSummary("Sync")
+	ev.AddAttendee("pat@example.com", ics.WithCN("O\"Brien, Pat\nRoom ^2"))
+
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf, ics.WithRFC6868Parameters(true), ics.WithNewLineWindows); err != nil {
+		panic(err)
+	}
+	fmt.Println(strings.Contains(buf.String(), `CN="O^'Brien, Pat^nRoom ^^2"`))
+	// Output:
+	// true
+}
+
+func ExampleInvalidCharContext_contextualRecovery() {
+	cal := ics.NewCalendar()
+	ev := cal.AddEvent("ctx-1")
+	ev.SetSummary("Status\x00OK")
+	ev.SetDescription("Details\x07Here")
+
+	var buf strings.Builder
+	err := cal.SerializeTo(&buf, ics.WithInvalidCharHandler(func(ctx ics.InvalidCharContext) (string, error) {
+		if ctx.PropertyName == "SUMMARY" {
+			return "_", nil
+		}
+		if ctx.PropertyName == "DESCRIPTION" {
+			return "", nil
+		}
+		return "", ics.ErrDisallowedControlChar
+	}), ics.WithNewLineWindows)
+	if err != nil {
+		panic(err)
+	}
+	out := buf.String()
+	fmt.Println(strings.Contains(out, "SUMMARY:Status_OK"), strings.Contains(out, "DESCRIPTION:DetailsHere"))
+	// Output:
+	// true true
+}
+
+func ExampleParseRecurrenceRuleWithTemporal() {
+	rule, untilTV, err := ics.ParseRecurrenceRuleWithTemporal("FREQ=WEEKLY;UNTIL=20260301T100000")
+	if err != nil {
+		panic(err)
+	}
+	formatted, err := rule.StringForStart(ics.FloatingDateTime{Year: 2026, Month: time.March, Day: 1, Hour: 9})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(untilTV.ValueType(), formatted)
+	// Output:
+	// DATE-TIME FREQ=WEEKLY;UNTIL=20260301T100000
 }

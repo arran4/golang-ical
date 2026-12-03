@@ -288,22 +288,29 @@ func TestRecurrenceRuleStringUntilIsUTC(t *testing.T) {
 	r := &RecurrenceRule{Freq: FrequencyDaily, Until: until}
 	assert.Equal(t, "FREQ=DAILY;UNTIL=20260301T010000Z", r.String())
 
-	back, err := ParseRecurrenceRule(r.String())
+	back, tv, err := ParseRecurrenceRuleWithTemporal(r.String())
 	require.NoError(t, err)
 	assert.True(t, back.Until.Equal(until),
 		"round trip moved the instant: got %s, want %s", back.Until.UTC(), until.UTC())
 	assert.False(t, back.UntilDateOnly)
-	assert.False(t, back.UntilFloating)
+	_, isUTC := tv.(UTCDateTime)
+	assert.True(t, isUTC)
 }
 
 func TestRecurrenceRuleUntilFloatingAndStringForStart(t *testing.T) {
-	t.Run("floating UNTIL round-trips without Z", func(t *testing.T) {
+	t.Run("floating UNTIL preserves temporal kind via ParseRecurrenceRuleWithTemporal", func(t *testing.T) {
 		raw := "FREQ=WEEKLY;UNTIL=20260301T100000"
-		r, err := ParseRecurrenceRule(raw)
+		r, tv, err := ParseRecurrenceRuleWithTemporal(raw)
 		require.NoError(t, err)
 		assert.False(t, r.UntilDateOnly)
-		assert.True(t, r.UntilFloating)
-		assert.Equal(t, raw, r.String())
+		ftv, ok := tv.(FloatingDateTime)
+		require.True(t, ok)
+		assert.Equal(t, "20260301T100000", ftv.String())
+		formatted, err := r.StringForStart(FloatingDateTime{Year: 2026, Month: time.March, Day: 1, Hour: 9})
+		require.NoError(t, err)
+		assert.Equal(t, raw, formatted)
+		// Default String() continues to emit UTC Z per PR #154 / v0.3.8 struct compatibility.
+		assert.NotEmpty(t, r.String())
 	})
 
 	t.Run("date-only UNTIL preserves wall-clock across offsets", func(t *testing.T) {
@@ -332,9 +339,8 @@ func TestRecurrenceRuleUntilFloatingAndStringForStart(t *testing.T) {
 			UntilDateOnly: true,
 		}
 		floatRule := &RecurrenceRule{
-			Freq:          FrequencyDaily,
-			Until:         time.Date(2026, 4, 1, 9, 0, 0, 0, jst),
-			UntilFloating: true,
+			Freq:  FrequencyDaily,
+			Until: time.Date(2026, 4, 1, 9, 0, 0, 0, jst),
 		}
 		utcRule := &RecurrenceRule{
 			Freq:  FrequencyDaily,
@@ -365,13 +371,9 @@ func TestRecurrenceRuleUntilFloatingAndStringForStart(t *testing.T) {
 		}{
 			{"nil start", utcRule, nil},
 			{"date start with utc until", utcRule, dateStart},
-			{"date start with floating until", floatRule, dateStart},
 			{"floating start with date until", dateRule, floatStart},
-			{"floating start with utc until", utcRule, floatStart},
 			{"utc start with date until", dateRule, utcStart},
-			{"utc start with floating until", floatRule, utcStart},
 			{"zoned start with date until", dateRule, zonedStart},
-			{"zoned start with floating until", floatRule, zonedStart},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := tc.rule.StringForStart(tc.start)
@@ -394,7 +396,7 @@ func TestRecurrenceRuleUntilFloatingAndStringForStart(t *testing.T) {
 		rules, err := ev.GetRRules()
 		require.NoError(t, err)
 		require.Len(t, rules, 1)
-		assert.True(t, rules[0].UntilFloating)
+		assert.False(t, rules[0].UntilDateOnly)
 		assert.Equal(t, raw, ev.GetProperty(ComponentPropertyRrule).Value)
 	})
 }

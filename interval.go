@@ -26,10 +26,15 @@ type BaseOccurrenceOnly bool
 // recurring event when RRULE or EXRULE properties are present.
 type RecurrenceEvaluator func(event *VEvent, point time.Time, ops ...any) (bool, error)
 
+// OccurrenceConflictResolver resolves contradictory explicit PERIOD durations
+// for RDATE entries sharing the same start identity.
+type OccurrenceConflictResolver func(existing, incoming EventInterval) (EventInterval, error)
+
 type intervalOptions struct {
-	baseOnly    bool
-	evaluator   RecurrenceEvaluator
-	temporalOps []any
+	baseOnly         bool
+	evaluator        RecurrenceEvaluator
+	conflictResolver OccurrenceConflictResolver
+	temporalOps      []any
 }
 
 func parseIntervalOptions(ops ...any) (intervalOptions, error) {
@@ -42,6 +47,10 @@ func parseIntervalOptions(ops ...any) (intervalOptions, error) {
 			cfg.evaluator = v
 		case func(*VEvent, time.Time, ...any) (bool, error):
 			cfg.evaluator = RecurrenceEvaluator(v)
+		case OccurrenceConflictResolver:
+			cfg.conflictResolver = v
+		case func(EventInterval, EventInterval) (EventInterval, error):
+			cfg.conflictResolver = OccurrenceConflictResolver(v)
 		default:
 			cfg.temporalOps = append(cfg.temporalOps, op)
 		}
@@ -196,8 +205,26 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 		return false, err
 	}
 
-	candidates := make([]EventInterval, 0, 1+len(rVals))
-	candidates = append(candidates, base)
+	type resolvedOccurrence struct {
+		interval       EventInterval
+		explicitPeriod bool
+		hasDate        bool
+		date           CivilDate
+	}
+
+	candidates := make([]resolvedOccurrence, 0, 1+len(rVals))
+	baseCand := resolvedOccurrence{interval: base}
+	if base.AllDay {
+		if startProp := event.GetProperty(ComponentPropertyDtStart); startProp != nil {
+			if tv, err := ParseTemporalValue(&startProp.BaseProperty, event.temporalOptions(cfg.temporalOps...)...); err == nil {
+				if cd, ok := tv.(CivilDate); ok {
+					baseCand.hasDate = true
+					baseCand.date = cd
+				}
+			}
+		}
+	}
+	candidates = append(candidates, baseCand)
 
 	var baseClockDuration time.Duration
 	if hasExplicitEnd {
@@ -210,8 +237,10 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 			return false, err
 		}
 		var occEnd time.Time
+		isPeriod := false
 		switch p := rv.(type) {
 		case PeriodValue:
+			isPeriod = true
 			occEnd, err = p.EndTime()
 			if err != nil {
 				return false, err
@@ -245,42 +274,84 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 				occEnd = occStart
 			}
 		}
-		candidates = append(candidates, EventInterval{
-			Start:  occStart,
-			End:    occEnd,
-			AllDay: rv.AllDay(),
-		})
+
+		incoming := resolvedOccurrence{
+			interval: EventInterval{
+				Start:  occStart,
+				End:    occEnd,
+				AllDay: rv.AllDay(),
+			},
+			explicitPeriod: isPeriod,
+		}
+		if cd, ok := rv.TemporalStart().(CivilDate); ok && rv.AllDay() {
+			incoming.hasDate = true
+			incoming.date = cd
+		}
+
+		mergedIdx := -1
+		for i := range candidates {
+			if sameOccurrenceIdentity(candidates[i].interval, candidates[i].hasDate, candidates[i].date, incoming.interval, incoming.hasDate, incoming.date) {
+				mergedIdx = i
+				break
+			}
+		}
+		if mergedIdx < 0 {
+			candidates = append(candidates, incoming)
+			continue
+		}
+
+		existing := &candidates[mergedIdx]
+		switch {
+		case incoming.explicitPeriod && !existing.explicitPeriod:
+			*existing = incoming
+		case !incoming.explicitPeriod:
+			// Duplicate non-PERIOD start collapses silently; existing explicit PERIOD
+			// takes precedence over inherited event duration (RFC 5545 §3.8.5.3).
+		case existing.interval.End.Equal(incoming.interval.End) && existing.interval.AllDay == incoming.interval.AllDay:
+			// Identical duplicate explicit PERIOD collapses cleanly.
+		default:
+			if cfg.conflictResolver != nil {
+				resolved, err := cfg.conflictResolver(existing.interval, incoming.interval)
+				if err != nil {
+					return false, err
+				}
+				existing.interval = resolved
+			} else {
+				return false, fmt.Errorf("%w: conflicting explicit PERIOD durations starting at %v (%v vs %v)", ErrInvalidEventInterval, incoming.interval.Start, existing.interval.End, incoming.interval.End)
+			}
+		}
 	}
 
-	excludedPeriod, err := buildExclusions(exVals, point)
+	excludedSet, err := buildExclusions(exVals)
 	if err != nil {
 		return false, err
 	}
 
 	for _, occ := range candidates {
-		if !occ.Contains(point) {
+		if isOccurrenceExcluded(occ.interval, occ.hasDate, occ.date, excludedSet) {
 			continue
 		}
-		excluded, err := isOccurrenceExcluded(occ, excludedPeriod, exVals, point)
-		if err != nil {
-			return false, err
-		}
-		if !excluded {
+		if occ.interval.Contains(point) {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-type excludedTime struct {
-	instant   time.Time
-	allDay    bool
-	date      CivilDate
-	hasPeriod bool
-	end       time.Time
+func sameOccurrenceIdentity(a EventInterval, aHasDate bool, aDate CivilDate, b EventInterval, bHasDate bool, bDate CivilDate) bool {
+	if aHasDate && bHasDate {
+		return aDate == bDate
+	}
+	return a.Start.Equal(b.Start)
 }
 
-func buildExclusions(exVals []RecurrenceDateValue, _ time.Time) ([]excludedTime, error) {
+type excludedTime struct {
+	instant time.Time
+	allDay  bool
+	date    CivilDate
+}
+
+func buildExclusions(exVals []RecurrenceDateValue) ([]excludedTime, error) {
 	if len(exVals) == 0 {
 		return nil, nil
 	}
@@ -297,32 +368,25 @@ func buildExclusions(exVals []RecurrenceDateValue, _ time.Time) ([]excludedTime,
 		if cd, ok := ev.TemporalStart().(CivilDate); ok {
 			item.date = cd
 		}
-		if pv, ok := ev.(PeriodValue); ok {
-			exEnd, err := pv.EndTime()
-			if err != nil {
-				return nil, err
-			}
-			item.hasPeriod = true
-			item.end = exEnd
-		}
 		out = append(out, item)
 	}
 	return out, nil
 }
 
-func isOccurrenceExcluded(occ EventInterval, excluded []excludedTime, _ []RecurrenceDateValue, point time.Time) (bool, error) {
+func isOccurrenceExcluded(occ EventInterval, hasDate bool, occDate CivilDate, excluded []excludedTime) bool {
 	for _, ex := range excluded {
-		if occ.Start.Equal(ex.instant) {
-			return true, nil
-		}
-		if occ.AllDay && ex.allDay {
-			if occ.Start.Year() == ex.date.Year && occ.Start.Month() == ex.date.Month && occ.Start.Day() == ex.date.Day {
-				return true, nil
+		if hasDate && ex.allDay {
+			if occDate == ex.date {
+				return true
 			}
+			continue
 		}
-		if ex.hasPeriod && !point.Before(ex.instant) && point.Before(ex.end) {
-			return true, nil
+		if occ.Start.Equal(ex.instant) {
+			return true
+		}
+		if occ.AllDay && ex.allDay && occ.Start.Year() == ex.date.Year && occ.Start.Month() == ex.date.Month && occ.Start.Day() == ex.date.Day {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }

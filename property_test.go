@@ -480,14 +480,18 @@ func TestParamValueEscapersDropControlCharacters(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			u, err := escapeValueStringWithHandler(tt.input, StripInvalidChars)
+			u, err := encodeParamValueWithContext(tt.input, nil, "CN", 0, ValueDataType(""), false, LegacyParameterCodec{}, StripInvalidChars)
 			assert.NoError(t, err)
 			assert.Equal(t, tt.unquoted, u)
-			q, err := quotedValueStringWithHandler(tt.input, StripInvalidChars)
+			q, err := encodeParamValueWithContext(tt.input, nil, "ALTREP", 0, ValueDataType(""), true, LegacyParameterCodec{}, StripInvalidChars)
 			assert.NoError(t, err)
 			assert.Equal(t, tt.quoted, q)
 		})
 	}
+
+	// Verify direct legacy parameter helpers escape/quote as expected without mutation.
+	assert.Equal(t, `a\,b\;c\:d\"e\\f`, escapeValueString(`a,b;c:d"e\f`))
+	assert.Equal(t, `"a,b;c:d\"e\\f"`, quotedValueString(`a,b;c:d"e\f`))
 }
 
 func serializeParamValue(t *testing.T, key, value string) string {

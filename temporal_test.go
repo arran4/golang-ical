@@ -175,3 +175,59 @@ func TestVTimezoneAddDaylight(t *testing.T) {
 	assert.Contains(t, s, "BEGIN:STANDARD\r\n")
 	assert.Contains(t, s, "BEGIN:DAYLIGHT\r\n")
 }
+
+type customRFC8601Temporal struct {
+	when time.Time
+}
+
+func (c customRFC8601Temporal) ValueType() ValueDataType { return ValueDataTypeDateTime }
+func (c customRFC8601Temporal) String() string           { return c.when.UTC().Format(time.RFC3339) }
+func (c customRFC8601Temporal) ResolveTime(...any) (time.Time, error) {
+	return c.when, nil
+}
+
+func TestDSTWallClockResolutionAndSetTemporalValidation(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	// Spring-forward gap: 2025-03-09 02:30 in America/New_York does not exist.
+	// RFC 5545 §3.3.5 resolves using the UTC offset active before the transition (EST = -05:00 -> 07:30Z).
+	ev := NewEvent("dst-gap")
+	ev.SetProperty(ComponentPropertyDtStart, "20250309T023000", WithTZID("America/New_York"))
+	gotGap, err := ev.GetStartAt()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 3, 9, 7, 30, 0, 0, time.UTC), gotGap.UTC())
+
+	// Fall-back fold: 2025-11-02 01:30 occurs twice; RFC 5545 §3.3.5 selects the first occurrence (EDT = -04:00 -> 05:30Z).
+	ev.SetProperty(ComponentPropertyDtStart, "20251102T013000", WithTZID("America/New_York"))
+	gotFold, err := ev.GetStartAt()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 11, 2, 5, 30, 0, 0, time.UTC), gotFold.UTC())
+
+	// Contradictory VALUE/TZID parameters fail without mutating existing property.
+	ev.SetStartAt(time.Date(2025, 6, 1, 9, 0, 0, 0, ny))
+	origVal := ev.GetProperty(ComponentPropertyDtStart).Value
+	err = ev.SetTemporalProperty(ComponentPropertyDtStart, CivilDate{Year: 2025, Month: 6, Day: 1}, WithTZID("America/New_York"))
+	require.Error(t, err)
+	assert.Equal(t, origVal, ev.GetProperty(ComponentPropertyDtStart).Value)
+
+	err = ev.SetTemporalProperty(ComponentPropertyDtStart, ZonedDateTime{
+		Year: 2025, Month: 6, Day: 1, Hour: 9, TZID: "America/New_York", Location: ny,
+	}, WithValue("DATE"))
+	require.Error(t, err)
+	assert.Equal(t, origVal, ev.GetProperty(ComponentPropertyDtStart).Value)
+
+	// Custom TimeValueParser & custom TemporalValue integration.
+	ev.SetProperty(ComponentPropertyDtStart, "custom-2025-07-04")
+	parser := TimeValueParser(func(raw string, params map[string][]string, ops ...any) (TemporalValue, error) {
+		if raw == "custom-2025-07-04" {
+			return customRFC8601Temporal{when: time.Date(2025, 7, 4, 12, 0, 0, 0, time.UTC)}, nil
+		}
+		return nil, errors.New("unexpected")
+	})
+	tv, err := ev.GetTemporalProperty(ComponentPropertyDtStart, parser)
+	require.NoError(t, err)
+	resolved, err := tv.ResolveTime()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 7, 4, 12, 0, 0, 0, time.UTC), resolved)
+}

@@ -481,14 +481,26 @@ Property names, parameter names, `VALUE` data types, `RRULE` tokens, and `PERIOD
 Default `ToText` and `Serialize` preserve existing byte behavior for backward compatibility. Opt into stricter RFC 5545 / RFC 6868 output per call:
 
 ```go
-// Standards bundle: CRLF line endings, StripInvalidChars, CR/CRLF -> \n, and RFC 6868 parameters (^n, ^^, ^')
-out := cal.Serialize(ics.WithStandardsSerialization())
+// Standards bundle: CRLF line endings, RejectInvalidChars, CR/CRLF -> \n, and RFC 6868 parameters (^n, ^^, ^')
+var buf strings.Builder
+if err := cal.SerializeTo(&buf, ics.WithStandardsSerialization()); err != nil {
+    // Handles disallowed control characters or invalid identifiers without corrupting output
+}
 
-// Or configure policies individually:
+// Or configure policies individually (including contextual recovery with InvalidCharContext):
 escaped, err := ics.ToTextWithOptions(rawText,
     ics.WithInvalidCharHandler(ics.StripInvalidChars), // or RejectInvalidChars / ReplaceInvalidChars("?")
     ics.WithNormalizeLineBreaks(true),
 )
+
+// Contextual recovery inspects PropertyName, ParameterName, ValueIndex, ValueType, and EncodingContext:
+var customOut strings.Builder
+err = cal.SerializeTo(&customOut, ics.WithInvalidCharHandler(func(ctx ics.InvalidCharContext) (string, error) {
+    if ctx.PropertyName == "DESCRIPTION" {
+        return "?", nil
+    }
+    return "", ics.ErrDisallowedControlChar
+}))
 
 // Parse & round-trip RFC 6868 parameters:
 cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
@@ -496,4 +508,11 @@ cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
 
 ### Recurrence `UNTIL` Serialization
 
-`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`) and `UntilFloating` (`YYYYMMDDTHHMMSS`). Use `RecurrenceRule.StringForStart(startTemporalValue)` to validate RFC 5545 §3.3.10 / Erratum 4414 agreement against `DTSTART`.
+`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`). Use `ParseRecurrenceRuleWithTemporal` to inspect whether a parsed `UNTIL` was `CivilDate`, `FloatingDateTime`, or `UTCDateTime`, and use `RecurrenceRule.StringForStart(startTemporalValue)` to format and validate `UNTIL` against `DTSTART` per RFC 5545 §3.3.10 / Erratum 4414.
+
+## Design Principles
+
+- **Text-oriented storage**: Properties, parameters, slices, and maps remain the canonical calendar representation; typed helpers inspect values on demand without mutating stored text.
+- **Additive compatibility**: Historical defaults and public API signatures stay stable; stricter RFC behaviors and contextual overrides are enabled through options.
+- **Meaningful round-trip preservation**: Unknown properties, parameters, components, and casing are preserved across parse/serialize cycles, though wire details such as parameter ordering, line folding, and equivalent escape forms may normalize rather than remaining universally byte-for-byte identical.
+- **Safe failure and explicit recovery**: Invalid identifiers, contradictory parameter combinations, and disallowed control characters under standards presets report typed errors rather than silently corrupting wire syntax.

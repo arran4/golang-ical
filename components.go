@@ -177,38 +177,39 @@ func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAP
 }
 
 // GetPropertyWithOptions returns the first matching property using an optional
-// IdentifierMatcher (defaulting to exact match first, then ASCII case-insensitive).
+// GetPropertyWithOptions returns the first matching property using an optional
+// IdentifierMatcher or ordered IdentifierMatchers (defaulting to exact match
+// first, then ASCII case-insensitive).
 func (cb *ComponentBase) GetPropertyWithOptions(componentProperty ComponentProperty, opts ...any) *IANAProperty {
-	var matcher IdentifierMatcher
+	stages := defaultFirstMatchStages
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case IdentifierMatcher:
-			matcher = v
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
 		case func(string, string) bool:
-			matcher = IdentifierMatcher(v)
-		}
-	}
-	target := string(componentProperty)
-	if matcher != nil {
-		for i := range cb.Properties {
-			if matcher(cb.Properties[i].IANAToken, target) {
-				return &cb.Properties[i]
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		}
+	}
+	idx := findFirstMatchingIndex(cb.Properties, componentPropToken, string(componentProperty), stages)
+	if idx < 0 {
 		return nil
 	}
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == target {
-			return &cb.Properties[i]
-		}
-	}
-	for i := range cb.Properties {
-		if componentProperty.Matches(cb.Properties[i].IANAToken) {
-			return &cb.Properties[i]
-		}
-	}
-	return nil
+	return &cb.Properties[idx]
 }
+
+func componentPropToken(p IANAProperty) string { return p.IANAToken }
 
 // GetProperties returns all ASCII case-insensitive token matches in storage order.
 // ComponentProperty.Singular and Multiple describe a subset of RFC rules.
@@ -217,27 +218,36 @@ func (cb *ComponentBase) GetProperties(componentProperty ComponentProperty) []*I
 }
 
 // GetPropertiesWithOptions returns all matching properties using an optional
-// IdentifierMatcher (defaulting to ASCIIIdentifierMatch).
+// IdentifierMatcher or ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch).
 func (cb *ComponentBase) GetPropertiesWithOptions(componentProperty ComponentProperty, opts ...any) []*IANAProperty {
-	matcher := ASCIIIdentifierMatch
+	stages := defaultAllMatchStages
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case IdentifierMatcher:
 			if v != nil {
-				matcher = v
+				stages = IdentifierMatchers{v}
 			}
 		case func(string, string) bool:
 			if v != nil {
-				matcher = IdentifierMatcher(v)
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		}
 	}
-	target := string(componentProperty)
-	var result []*IANAProperty
-	for i := range cb.Properties {
-		if matcher(cb.Properties[i].IANAToken, target) {
-			result = append(result, &cb.Properties[i])
-		}
+	indices := findAllMatchingIndices(cb.Properties, componentPropToken, string(componentProperty), stages)
+	if len(indices) == 0 {
+		return nil
+	}
+	result := make([]*IANAProperty, 0, len(indices))
+	for _, idx := range indices {
+		result = append(result, &cb.Properties[idx])
 	}
 	return result
 }
@@ -251,14 +261,14 @@ func (cb *ComponentBase) HasProperty(componentProperty ComponentProperty) bool {
 // match, preserving its existing IANAToken spelling) for the property, otherwise
 // adds it. Existing parameters on the matched property are replaced.
 func (cb *ComponentBase) SetProperty(property ComponentProperty, value string, params ...PropertyParameter) {
-	cb.setPropertyWithOptions(property, value, nil, false, false, params)
+	cb.setPropertyWithOptions(property, value, defaultFirstMatchStages, false, false, params)
 }
 
 // SetPropertyWithOptions updates or adds a component property with optional
-// IdentifierMatcher, PropertyParameter, PreserveParametersOption, and
-// MergeParametersOption arguments.
+// IdentifierMatcher, IdentifierMatchers, PropertyParameter, PreserveParametersOption,
+// and MergeParametersOption arguments.
 func (cb *ComponentBase) SetPropertyWithOptions(property ComponentProperty, value string, opts ...any) error {
-	var matcher IdentifierMatcher
+	stages := defaultFirstMatchStages
 	var preserve bool
 	var merge bool
 	var params []PropertyParameter
@@ -269,9 +279,21 @@ func (cb *ComponentBase) SetPropertyWithOptions(property ComponentProperty, valu
 		case PropertyParameter:
 			params = append(params, v)
 		case IdentifierMatcher:
-			matcher = v
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
 		case func(string, string) bool:
-			matcher = IdentifierMatcher(v)
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
 		case PreserveParametersOption:
 			preserve = bool(v)
 		case MergeParametersOption:
@@ -280,36 +302,13 @@ func (cb *ComponentBase) SetPropertyWithOptions(property ComponentProperty, valu
 			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	cb.setPropertyWithOptions(property, value, matcher, preserve, merge, params)
+	cb.setPropertyWithOptions(property, value, stages, preserve, merge, params)
 	return nil
 }
 
-func (cb *ComponentBase) setPropertyWithOptions(property ComponentProperty, value string, matcher IdentifierMatcher, preserve bool, merge bool, params []PropertyParameter) {
+func (cb *ComponentBase) setPropertyWithOptions(property ComponentProperty, value string, stages IdentifierMatchers, preserve bool, merge bool, params []PropertyParameter) {
 	target := string(property)
-	idx := -1
-	if matcher != nil {
-		for i := range cb.Properties {
-			if matcher(cb.Properties[i].IANAToken, target) {
-				idx = i
-				break
-			}
-		}
-	} else {
-		for i := range cb.Properties {
-			if cb.Properties[i].IANAToken == target {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			for i := range cb.Properties {
-				if property.Matches(cb.Properties[i].IANAToken) {
-					idx = i
-					break
-				}
-			}
-		}
-	}
+	idx := findFirstMatchingIndex(cb.Properties, componentPropToken, target, stages)
 	if idx >= 0 {
 		cb.Properties[idx].Value = value
 		cb.Properties[idx].ICalParameters = applyPropertyParameters(cb.Properties[idx].ICalParameters, params, preserve, merge)
@@ -326,6 +325,32 @@ func (cb *ComponentBase) ReplaceProperty(property ComponentProperty, value strin
 	removed := cb.RemoveProperty(property)
 	cb.AddProperty(property, value, params...)
 	return removed
+}
+
+// ReplacePropertyWithOptions replaces all properties matching property under the
+// configured matching stages (defaulting to ASCIIIdentifierMatch) with a single
+// new property entry.
+func (cb *ComponentBase) ReplacePropertyWithOptions(property ComponentProperty, value string, opts ...any) ([]IANAProperty, error) {
+	var matchOpts []any
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher, func(string, string) bool, IdentifierMatchers, []IdentifierMatcher:
+			matchOpts = append(matchOpts, v)
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	removed, err := cb.RemovePropertyWithOptions(property, matchOpts...)
+	if err != nil {
+		return nil, err
+	}
+	cb.AddProperty(property, value, params...)
+	return removed, nil
 }
 
 // AddProperty appends a property
@@ -356,9 +381,10 @@ func (cb *ComponentBase) RemoveProperty(removeProp ComponentProperty) []IANAProp
 }
 
 // RemovePropertyWithOptions removes matching properties using optional
-// IdentifierMatcher (defaulting to ASCIIIdentifierMatch) and filter predicates.
+// IdentifierMatcher, ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch),
+// and filter predicates.
 func (cb *ComponentBase) RemovePropertyWithOptions(removeProp ComponentProperty, opts ...any) ([]IANAProperty, error) {
-	matcher := ASCIIIdentifierMatch
+	stages := defaultAllMatchStages
 	var predicate func(IANAProperty) bool
 	for i, opt := range opts {
 		switch v := opt.(type) {
@@ -366,11 +392,19 @@ func (cb *ComponentBase) RemovePropertyWithOptions(removeProp ComponentProperty,
 			continue
 		case IdentifierMatcher:
 			if v != nil {
-				matcher = v
+				stages = IdentifierMatchers{v}
 			}
 		case func(string, string) bool:
 			if v != nil {
-				matcher = IdentifierMatcher(v)
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		case func(IANAProperty) bool:
 			predicate = v
@@ -378,12 +412,15 @@ func (cb *ComponentBase) RemovePropertyWithOptions(removeProp ComponentProperty,
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	target := string(removeProp)
+	indices := findAllMatchingIndices(cb.Properties, componentPropToken, string(removeProp), stages)
+	matchedSet := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		matchedSet[idx] = true
+	}
 	var keptProperties []IANAProperty
 	var removedProperties []IANAProperty
 	for i := range cb.Properties {
-		matches := matcher(cb.Properties[i].IANAToken, target)
-		if !matches || (predicate != nil && !predicate(cb.Properties[i])) {
+		if !matchedSet[i] || (predicate != nil && !predicate(cb.Properties[i])) {
 			keptProperties = append(keptProperties, cb.Properties[i])
 		} else {
 			removedProperties = append(removedProperties, cb.Properties[i])
@@ -508,72 +545,124 @@ func (cb *ComponentBase) setTimestampInLocation(prop ComponentProperty, t time.T
 		loc = t.Location()
 	}
 	if loc == nil || loc == time.UTC {
-		cb.SetProperty(prop, t.UTC().Format(icalTimestampFormatUtc), params...)
+		filtered := make([]PropertyParameter, 0, len(params))
+		for _, p := range params {
+			if p == nil {
+				continue
+			}
+			k, _ := p.KeyValue()
+			if ParameterTzid.Matches(k) {
+				continue
+			}
+			filtered = append(filtered, p)
+		}
+		cb.SetProperty(prop, t.UTC().Format(icalTimestampFormatUtc), filtered...)
 		return
 	}
 	localT := t.In(loc)
 	allParams := make([]PropertyParameter, 0, len(params)+1)
-	allParams = append(allParams, params...)
-	allParams = append(allParams, WithTZID(loc.String()))
+	hasTZID := false
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		k, _ := p.KeyValue()
+		if ParameterTzid.Matches(k) {
+			hasTZID = true
+		}
+		allParams = append(allParams, p)
+	}
+	if !hasTZID {
+		allParams = append(allParams, WithTZID(loc.String()))
+	}
 	cb.SetProperty(prop, localT.Format(icalTimestampFormatLocal), allParams...)
 }
 
+func validateTemporalParams(val TemporalValue, tzidExpected string, params []PropertyParameter) (hasValue bool, hasTZID bool, err error) {
+	wantType := val.ValueType()
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		k, vs := p.KeyValue()
+		switch {
+		case ParameterValue.Matches(k):
+			hasValue = true
+			if len(vs) != 1 || canonicalValueDataType(vs[0]) != wantType {
+				return false, false, fmt.Errorf("%w: VALUE=%v contradicts %s temporal value", ErrInvalidOpArg, vs, wantType)
+			}
+		case ParameterTzid.Matches(k):
+			hasTZID = true
+			if tzidExpected == "" {
+				return false, false, fmt.Errorf("%w: TZID parameter is not allowed on %T", ErrInvalidOpArg, val)
+			}
+			if len(vs) != 1 || vs[0] != tzidExpected {
+				return false, false, fmt.Errorf("%w: TZID=%v contradicts ZonedDateTime TZID %q", ErrInvalidOpArg, vs, tzidExpected)
+			}
+		}
+	}
+	return hasValue, hasTZID, nil
+}
+
 // SetTemporalProperty serializes val to prop using canonical RFC 5545 formatting
-// (including VALUE=DATE for CivilDate and TZID for ZonedDateTime).
+// (including VALUE=DATE for CivilDate and TZID for ZonedDateTime). It rejects
+// contradictory VALUE or TZID parameters before mutating the component.
 func (cb *ComponentBase) SetTemporalProperty(prop ComponentProperty, val TemporalValue, params ...PropertyParameter) error {
 	if val == nil {
 		return fmt.Errorf("%w: nil TemporalValue", ErrInvalidOpArg)
 	}
-	allParams := make([]PropertyParameter, 0, len(params)+1)
-	allParams = append(allParams, params...)
+
+	var tzid string
+	var appendValue bool
 	switch v := val.(type) {
 	case CivilDate:
-		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
-		cb.SetProperty(prop, v.String(), allParams...)
+		appendValue = true
 	case *CivilDate:
 		if v == nil {
 			return fmt.Errorf("%w: nil CivilDate", ErrInvalidOpArg)
 		}
-		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
-		cb.SetProperty(prop, v.String(), allParams...)
+		appendValue = true
 	case FloatingDateTime:
-		cb.SetProperty(prop, v.String(), allParams...)
 	case *FloatingDateTime:
 		if v == nil {
 			return fmt.Errorf("%w: nil FloatingDateTime", ErrInvalidOpArg)
 		}
-		cb.SetProperty(prop, v.String(), allParams...)
 	case UTCDateTime:
-		cb.SetProperty(prop, v.String(), allParams...)
 	case *UTCDateTime:
 		if v == nil {
 			return fmt.Errorf("%w: nil UTCDateTime", ErrInvalidOpArg)
 		}
-		cb.SetProperty(prop, v.String(), allParams...)
 	case ZonedDateTime:
-		tzid := v.TZID
+		tzid = v.TZID
 		if tzid == "" && v.Location != nil {
 			tzid = v.Location.String()
 		}
-		if tzid != "" {
-			allParams = append(allParams, WithTZID(tzid))
-		}
-		cb.SetProperty(prop, v.String(), allParams...)
 	case *ZonedDateTime:
 		if v == nil {
 			return fmt.Errorf("%w: nil ZonedDateTime", ErrInvalidOpArg)
 		}
-		tzid := v.TZID
+		tzid = v.TZID
 		if tzid == "" && v.Location != nil {
 			tzid = v.Location.String()
 		}
-		if tzid != "" {
-			allParams = append(allParams, WithTZID(tzid))
-		}
-		cb.SetProperty(prop, v.String(), allParams...)
 	default:
-		cb.SetProperty(prop, val.String(), allParams...)
+		appendValue = val.ValueType() == ValueDataTypeDate
 	}
+
+	hasValue, hasTZID, err := validateTemporalParams(val, tzid, params)
+	if err != nil {
+		return err
+	}
+
+	allParams := make([]PropertyParameter, 0, len(params)+2)
+	allParams = append(allParams, params...)
+	if appendValue && !hasValue {
+		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
+	}
+	if tzid != "" && !hasTZID {
+		allParams = append(allParams, WithTZID(tzid))
+	}
+	cb.SetProperty(prop, val.String(), allParams...)
 	return nil
 }
 

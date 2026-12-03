@@ -22,6 +22,7 @@ var (
 	_ func(*ComponentBase) ([]*RecurrenceRule, error)             = (*ComponentBase).GetRRules
 	_ func(*ComponentBase) ([]*RecurrenceRule, error)             = (*ComponentBase).GetExRules
 	_ func(*ComponentBase, time.Duration) error                   = (*ComponentBase).SetDuration
+	_ func(*CalendarStream) (*ContentLine, int, error)            = (*CalendarStream).ReadLine
 	_ func(*VEvent) (time.Time, error)                            = (*VEvent).GetAllDayEndAt
 	_ func(*VEvent) (time.Time, error)                            = (*VEvent).GetAllDayDueAt
 	_ func(*VTodo) (time.Time, error)                             = (*VTodo).GetDueAt
@@ -100,5 +101,29 @@ func TestBackwardCompatibilityDefaultsAndMergedFeatures(t *testing.T) {
 		require.Len(t, rules, 1)
 		assert.Equal(t, FrequencyWeekly, rules[0].Freq)
 		assert.Equal(t, 4, rules[0].Count)
+	})
+
+	t.Run("unkeyed 15-field RecurrenceRule literal matches v0.3.8 layout", func(t *testing.T) {
+		until := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		r := RecurrenceRule{
+			FrequencyDaily,
+			until,
+			true,
+			10,
+			2,
+			[]int{0},
+			[]int{30},
+			[]int{9},
+			[]WeekdayNum{{Day: WeekdayMonday}},
+			[]int{1},
+			[]int{1},
+			[]int{1},
+			[]int{6},
+			[]int{1},
+			WeekdaySunday,
+		}
+		assert.Equal(t, FrequencyDaily, r.Freq)
+		assert.True(t, r.UntilDateOnly)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260601;COUNT=10;INTERVAL=2;BYSECOND=0;BYMINUTE=30;BYHOUR=9;BYDAY=MO;BYMONTHDAY=1;BYYEARDAY=1;BYWEEKNO=1;BYMONTH=6;BYSETPOS=1;WKST=SU", r.String())
 	})
 }

@@ -1448,6 +1448,8 @@ type Calendar struct {
 	timezoneMapper                  TimezoneMapper
 	fallbackLocation                *time.Location
 	parameterCodec                  ParameterValueCodec
+	ambiguityPolicy                 AmbiguityPolicy
+	parameterResolver               ParameterResolver
 }
 
 // NewCalendar returns a basic Calendar using a default product identifier.
@@ -1496,10 +1498,14 @@ type WithNewLine string
 
 func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
 	var defaultCodec ParameterValueCodec
+	defaultPolicy := AmbiguityPreferCanonical
+	var defaultResolver ParameterResolver
 	if cal != nil {
 		defaultCodec = cal.parameterCodec
+		defaultPolicy = cal.ambiguityPolicy
+		defaultResolver = cal.parameterResolver
 	}
-	serializeConfig, err := parseSerializeOpsWithDefaults(defaultCodec, ops)
+	serializeConfig, err := parseSerializeOpsWithDefaults(defaultCodec, defaultPolicy, defaultResolver, ops)
 	if err != nil {
 		return err
 	}
@@ -1534,6 +1540,8 @@ type SerializationConfiguration struct {
 	invalidCharHandler  InvalidCharHandler
 	normalizeLineBreaks bool
 	parameterCodec      ParameterValueCodec
+	ambiguityPolicy     AmbiguityPolicy
+	parameterResolver   ParameterResolver
 }
 
 // SerializationOption provides functional options for Serialize and SerializeTo.
@@ -1541,14 +1549,16 @@ type SerializationOption func(*SerializationConfiguration) error
 
 // parseSerializeOps interprets the optional arguments provided to Serialize or
 // SerializeTo. It accepts line length, newline, serialization options,
-// encoding/parameter options, timezone mappers, and explicit configuration.
+// encoding/parameter options, ambiguity policies, timezone mappers, and explicit configuration.
 func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
-	return parseSerializeOpsWithDefaults(nil, ops)
+	return parseSerializeOpsWithDefaults(nil, AmbiguityPreferCanonical, nil, ops)
 }
 
-func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, ops []any) (*SerializationConfiguration, error) {
+func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, defaultPolicy AmbiguityPolicy, defaultResolver ParameterResolver, ops []any) (*SerializationConfiguration, error) {
 	serializeConfig := defaultSerializationOptions()
 	serializeConfig.parameterCodec = defaultCodec
+	serializeConfig.ambiguityPolicy = defaultPolicy
+	serializeConfig.parameterResolver = defaultResolver
 	for opi, op := range ops {
 		switch op := op.(type) {
 		case WithLineLength:
@@ -1565,7 +1575,7 @@ func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, ops []any) 
 			serializeConfig.invalidCharHandler = op.handler
 		case InvalidCharHandler:
 			serializeConfig.invalidCharHandler = op
-		case func(rune) (string, error):
+		case func(InvalidCharContext) (string, error):
 			serializeConfig.invalidCharHandler = InvalidCharHandler(op)
 		case NormalizeLineBreaksOption:
 			serializeConfig.normalizeLineBreaks = bool(op)
@@ -1573,6 +1583,12 @@ func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, ops []any) 
 			serializeConfig.parameterCodec = op.codec
 		case ParameterValueCodec:
 			serializeConfig.parameterCodec = op
+		case AmbiguityPolicy:
+			serializeConfig.ambiguityPolicy = op
+		case ParameterResolver:
+			serializeConfig.parameterResolver = op
+		case func(Parameter, map[string][]string) (string, []string, error):
+			serializeConfig.parameterResolver = ParameterResolver(op)
 		case *SerializationConfiguration:
 			return op, nil
 		case TimezoneSerializationMapper:
@@ -1806,38 +1822,38 @@ func (cal *Calendar) GetProperty(property Property) *CalendarProperty {
 }
 
 // GetPropertyWithOptions returns the first matching calendar property using an
-// optional IdentifierMatcher (defaulting to exact match first, then ASCII).
+// optional IdentifierMatcher or ordered IdentifierMatchers (defaulting to exact
+// match first, then ASCII case-insensitive).
 func (cal *Calendar) GetPropertyWithOptions(property Property, opts ...any) *CalendarProperty {
-	var matcher IdentifierMatcher
+	stages := defaultFirstMatchStages
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case IdentifierMatcher:
-			matcher = v
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
 		case func(string, string) bool:
-			matcher = IdentifierMatcher(v)
-		}
-	}
-	target := string(property)
-	if matcher != nil {
-		for i := range cal.CalendarProperties {
-			if matcher(cal.CalendarProperties[i].IANAToken, target) {
-				return &cal.CalendarProperties[i]
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		}
+	}
+	idx := findFirstMatchingIndex(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	if idx < 0 {
 		return nil
 	}
-	for i := range cal.CalendarProperties {
-		if cal.CalendarProperties[i].IANAToken == target {
-			return &cal.CalendarProperties[i]
-		}
-	}
-	for i := range cal.CalendarProperties {
-		if property.Matches(cal.CalendarProperties[i].IANAToken) {
-			return &cal.CalendarProperties[i]
-		}
-	}
-	return nil
+	return &cal.CalendarProperties[idx]
 }
+
+func calendarPropToken(p CalendarProperty) string { return p.IANAToken }
 
 // GetProperties returns all calendar properties matching property using ASCII
 // case-insensitive comparison.
@@ -1846,27 +1862,36 @@ func (cal *Calendar) GetProperties(property Property) []*CalendarProperty {
 }
 
 // GetPropertiesWithOptions returns all matching calendar properties using an
-// optional IdentifierMatcher (defaulting to ASCIIIdentifierMatch).
+// optional IdentifierMatcher or ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch).
 func (cal *Calendar) GetPropertiesWithOptions(property Property, opts ...any) []*CalendarProperty {
-	matcher := ASCIIIdentifierMatch
+	stages := defaultAllMatchStages
 	for _, opt := range opts {
 		switch v := opt.(type) {
 		case IdentifierMatcher:
 			if v != nil {
-				matcher = v
+				stages = IdentifierMatchers{v}
 			}
 		case func(string, string) bool:
 			if v != nil {
-				matcher = IdentifierMatcher(v)
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		}
 	}
-	target := string(property)
-	var result []*CalendarProperty
-	for i := range cal.CalendarProperties {
-		if matcher(cal.CalendarProperties[i].IANAToken, target) {
-			result = append(result, &cal.CalendarProperties[i])
-		}
+	indices := findAllMatchingIndices(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	if len(indices) == 0 {
+		return nil
+	}
+	result := make([]*CalendarProperty, 0, len(indices))
+	for _, idx := range indices {
+		result = append(result, &cal.CalendarProperties[idx])
 	}
 	return result
 }
@@ -1898,10 +1923,10 @@ func (cal *Calendar) SetProperty(property Property, value string, params ...Prop
 }
 
 // SetPropertyWithOptions updates or adds a calendar property with optional
-// IdentifierMatcher, PropertyParameter, PreserveParametersOption, and
-// MergeParametersOption arguments.
+// IdentifierMatcher, IdentifierMatchers, PropertyParameter, PreserveParametersOption,
+// and MergeParametersOption arguments.
 func (cal *Calendar) SetPropertyWithOptions(property Property, value string, opts ...any) error {
-	var matcher IdentifierMatcher
+	stages := defaultFirstMatchStages
 	var preserve bool
 	var merge bool
 	var params []PropertyParameter
@@ -1912,9 +1937,21 @@ func (cal *Calendar) SetPropertyWithOptions(property Property, value string, opt
 		case PropertyParameter:
 			params = append(params, v)
 		case IdentifierMatcher:
-			matcher = v
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
 		case func(string, string) bool:
-			matcher = IdentifierMatcher(v)
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
 		case PreserveParametersOption:
 			preserve = bool(v)
 		case MergeParametersOption:
@@ -1923,14 +1960,14 @@ func (cal *Calendar) SetPropertyWithOptions(property Property, value string, opt
 			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	cal.setPropertyWithOptions(property, value, matcher, preserve, merge, params)
+	cal.setPropertyWithOptions(property, value, stages, preserve, merge, params)
 	return nil
 }
 
 // RemovePropertyWithOptions removes matching calendar properties using optional
-// IdentifierMatcher (defaulting to ASCIIIdentifierMatch) and filter predicates.
+// IdentifierMatcher, IdentifierMatchers, and filter predicates.
 func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) ([]CalendarProperty, error) {
-	matcher := ASCIIIdentifierMatch
+	stages := defaultAllMatchStages
 	var predicate func(CalendarProperty) bool
 	for i, opt := range opts {
 		switch v := opt.(type) {
@@ -1938,11 +1975,19 @@ func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) (
 			continue
 		case IdentifierMatcher:
 			if v != nil {
-				matcher = v
+				stages = IdentifierMatchers{v}
 			}
 		case func(string, string) bool:
 			if v != nil {
-				matcher = IdentifierMatcher(v)
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
 			}
 		case func(CalendarProperty) bool:
 			predicate = v
@@ -1950,12 +1995,15 @@ func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) (
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	target := string(property)
+	indices := findAllMatchingIndices(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	matchedSet := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		matchedSet[idx] = true
+	}
 	var kept []CalendarProperty
 	var removed []CalendarProperty
 	for i := range cal.CalendarProperties {
-		matches := matcher(cal.CalendarProperties[i].IANAToken, target)
-		if !matches || (predicate != nil && !predicate(cal.CalendarProperties[i])) {
+		if !matchedSet[i] || (predicate != nil && !predicate(cal.CalendarProperties[i])) {
 			kept = append(kept, cal.CalendarProperties[i])
 		} else {
 			removed = append(removed, cal.CalendarProperties[i])
@@ -1966,35 +2014,12 @@ func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) (
 }
 
 func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
-	cal.setPropertyWithOptions(property, value, nil, false, false, params)
+	cal.setPropertyWithOptions(property, value, defaultFirstMatchStages, false, false, params)
 }
 
-func (cal *Calendar) setPropertyWithOptions(property Property, value string, matcher IdentifierMatcher, preserve bool, merge bool, params []PropertyParameter) {
+func (cal *Calendar) setPropertyWithOptions(property Property, value string, stages IdentifierMatchers, preserve bool, merge bool, params []PropertyParameter) {
 	target := string(property)
-	idx := -1
-	if matcher != nil {
-		for i := range cal.CalendarProperties {
-			if matcher(cal.CalendarProperties[i].IANAToken, target) {
-				idx = i
-				break
-			}
-		}
-	} else {
-		for i := range cal.CalendarProperties {
-			if cal.CalendarProperties[i].IANAToken == target {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			for i := range cal.CalendarProperties {
-				if property.Matches(cal.CalendarProperties[i].IANAToken) {
-					idx = i
-					break
-				}
-			}
-		}
-	}
+	idx := findFirstMatchingIndex(cal.CalendarProperties, calendarPropToken, target, stages)
 	if idx >= 0 {
 		cal.CalendarProperties[idx].Value = value
 		cal.CalendarProperties[idx].ICalParameters = applyPropertyParameters(cal.CalendarProperties[idx].ICalParameters, params, preserve, merge)
@@ -2283,6 +2308,12 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			c.parameterCodec = opt.codec
 		case ParameterValueCodec:
 			c.parameterCodec = opt
+		case AmbiguityPolicy:
+			c.ambiguityPolicy = opt
+		case ParameterResolver:
+			c.parameterResolver = opt
+		case func(Parameter, map[string][]string) (string, []string, error):
+			c.parameterResolver = ParameterResolver(opt)
 		case PropertyParser:
 			if opt != nil {
 				c.propertyParser = opt
@@ -2313,10 +2344,12 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	if !hasCustomParser && c.parameterCodec != nil {
+	if !hasCustomParser && (c.parameterCodec != nil || c.ambiguityPolicy != AmbiguityPreferCanonical || c.parameterResolver != nil) {
 		codec := c.parameterCodec
+		policy := c.ambiguityPolicy
+		resolver := c.parameterResolver
 		c.propertyParser = func(raw ContentLine) (*BaseProperty, error) {
-			return parsePropertyWithCodec(raw, codec)
+			return parsePropertyWithOptions(raw, codec, policy, resolver)
 		}
 	}
 	return c, nil

@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	maxDurationDays = math.MaxInt64 / int64(24*time.Hour)
+	minDurationDays = math.MinInt64 / int64(24*time.Hour)
+)
+
 // Duration is a signed RFC 5545 DURATION value keeping calendar days and
 // elapsed clock time separate so callers can apply days before clock time
 // across daylight saving transitions.
@@ -31,10 +36,72 @@ func (d Duration) AddTo(t time.Time) time.Time {
 	return t.AddDate(0, 0, d.Days).Add(d.Clock)
 }
 
+// Validate checks that Duration does not mix positive and negative signs or
+// contain unnegatable minimum integer values.
+func (d Duration) Validate() error {
+	if (d.Days > 0 && d.Clock < 0) || (d.Days < 0 && d.Clock > 0) {
+		return fmt.Errorf("%w: mixed-sign fields Days=%d Clock=%v", ErrInvalidDuration, d.Days, d.Clock)
+	}
+	if d.Days == math.MinInt || d.Clock == math.MinInt64 {
+		return fmt.Errorf("%w: %w", ErrInvalidDuration, ErrDurationOverflow)
+	}
+	return nil
+}
+
+// CheckedTimeDuration projects the structured duration into an elapsed
+// time.Duration assuming 24-hour days, returning ErrInvalidDuration for
+// mixed-sign components or ErrDurationOverflow if the nominal span exceeds
+// time.Duration's range.
+func (d Duration) CheckedTimeDuration() (time.Duration, error) {
+	if err := d.Validate(); err != nil {
+		return 0, err
+	}
+	td, ovr := projectTimeDuration(d.Days, d.Clock)
+	if ovr != 0 {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidDuration, ErrDurationOverflow)
+	}
+	return td, nil
+}
+
 // TimeDuration converts the structured duration into a single elapsed time.Duration
-// assuming 24-hour days.
+// assuming 24-hour days, saturating to math.MaxInt64 / math.MinInt64 on overflow.
+// Use CheckedTimeDuration to receive an error on mixed signs or overflow.
 func (d Duration) TimeDuration() time.Duration {
-	return time.Duration(d.Days)*24*time.Hour + d.Clock
+	td, _ := projectTimeDuration(d.Days, d.Clock)
+	return td
+}
+
+func projectTimeDuration(days int, clock time.Duration) (time.Duration, int) {
+	const dayNs = int64(24 * time.Hour)
+	if int64(days) > maxDurationDays+maxDurationDays+2 {
+		return time.Duration(math.MaxInt64), 1
+	}
+	if int64(days) < minDurationDays-maxDurationDays-2 {
+		return time.Duration(math.MinInt64), -1
+	}
+	totalDays := int64(days) + int64(clock)/dayNs
+	remClk := int64(clock) % dayNs
+	if totalDays > 0 && remClk < 0 {
+		totalDays--
+		remClk += dayNs
+	} else if totalDays < 0 && remClk > 0 {
+		totalDays++
+		remClk -= dayNs
+	}
+	if totalDays > maxDurationDays {
+		return time.Duration(math.MaxInt64), 1
+	}
+	if totalDays < minDurationDays {
+		return time.Duration(math.MinInt64), -1
+	}
+	dayDur := totalDays * dayNs
+	if remClk > 0 && dayDur > math.MaxInt64-remClk {
+		return time.Duration(math.MaxInt64), 1
+	}
+	if remClk < 0 && dayDur < math.MinInt64-remClk {
+		return time.Duration(math.MinInt64), -1
+	}
+	return time.Duration(dayDur + remClk), 0
 }
 
 // IsNegative reports whether the duration represents a negative span.
@@ -48,7 +115,11 @@ func (d Duration) IsNegative() bool {
 	if d.Days > 0 && d.Clock >= 0 {
 		return false
 	}
-	return d.TimeDuration() < 0
+	td, ovr := projectTimeDuration(d.Days, d.Clock)
+	if ovr != 0 {
+		return ovr < 0
+	}
+	return td < 0
 }
 
 // IsZero reports whether both Days and Clock are zero.
@@ -318,13 +389,14 @@ func ParseDurations(value string) ([]Duration, error) {
 }
 
 // ParseDurationAsTimeDuration parses an RFC 5545 DURATION value and flattens it
-// into a Go time.Duration assuming 24-hour days.
+// into a Go time.Duration assuming 24-hour days, returning ErrDurationOverflow
+// if the duration exceeds time.Duration range.
 func ParseDurationAsTimeDuration(value string) (time.Duration, error) {
 	parsed, err := ParseDuration(value)
 	if err != nil {
 		return 0, err
 	}
-	return parsed.TimeDuration(), nil
+	return parsed.CheckedTimeDuration()
 }
 
 // SetDurationStr validates and stores a raw RFC 5545 DURATION property without
@@ -343,8 +415,12 @@ func (cb *ComponentBase) SetDurationStrWithOptions(duration string, ops ...any) 
 }
 
 // SetDurationValue validates and stores a structured Duration in the DURATION
-// property using canonical RFC 5545 notation.
+// property using canonical RFC 5545 notation without mutating the component on
+// error.
 func (cb *ComponentBase) SetDurationValue(d Duration, ops ...any) error {
+	if err := d.Validate(); err != nil {
+		return err
+	}
 	return cb.setValidatedDurationStr(d.String(), ops...)
 }
 

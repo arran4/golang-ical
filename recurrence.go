@@ -78,7 +78,6 @@ type RecurrenceRule struct {
 	Freq          Frequency
 	Until         time.Time // zero value if unset
 	UntilDateOnly bool      // true when UNTIL was parsed from a date-only value (no time component)
-	UntilFloating bool      // true when UNTIL was parsed from a floating DATE-TIME value (no "Z")
 	Count         int       // 0 if unset
 	Interval      int       // defaults to 1
 	BySecond      []int
@@ -96,9 +95,19 @@ type RecurrenceRule struct {
 // ParseRecurrenceRule parses an RRULE value string (without the "RRULE:" prefix)
 // into a RecurrenceRule struct.
 func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
+	rule, _, err := ParseRecurrenceRuleWithTemporal(s)
+	return rule, err
+}
+
+// ParseRecurrenceRuleWithTemporal parses an RRULE value string and also
+// returns the native TemporalValue (CivilDate, FloatingDateTime, or
+// UTCDateTime) of its UNTIL part when present, preserving floating vs UTC
+// representation without expanding the RecurrenceRule struct layout.
+func ParseRecurrenceRuleWithTemporal(s string) (*RecurrenceRule, TemporalValue, error) {
 	rule := &RecurrenceRule{
 		Interval: 1,
 	}
+	var untilTV TemporalValue
 
 	parts := strings.Split(s, ";")
 	for _, part := range parts {
@@ -107,7 +116,7 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 		}
 		kv := strings.SplitN(part, "=", 2)
 		if len(kv) != 2 {
-			return nil, fmt.Errorf("invalid RRULE part: %q", part)
+			return nil, nil, fmt.Errorf("invalid RRULE part: %q", part)
 		}
 		key, value := upperASCIIToken(kv[0]), kv[1]
 
@@ -116,72 +125,76 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 		case rruleKeyFreq:
 			rule.Freq = Frequency(upperASCIIToken(value))
 			if !isValidFrequency(rule.Freq) {
-				return nil, fmt.Errorf("invalid FREQ value: %q", value)
+				return nil, nil, fmt.Errorf("invalid FREQ value: %q", value)
 			}
 		case rruleKeyUntil:
-			rule.Until, rule.UntilDateOnly, rule.UntilFloating, err = parseRecurrenceTime(value)
+			var dateOnly bool
+			var tv TemporalValue
+			rule.Until, dateOnly, tv, err = parseRecurrenceTime(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid UNTIL value: %w", err)
+				return nil, nil, fmt.Errorf("invalid UNTIL value: %w", err)
 			}
+			rule.UntilDateOnly = dateOnly
+			untilTV = tv
 		case rruleKeyCount:
 			rule.Count, err = strconv.Atoi(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid COUNT value: %w", err)
+				return nil, nil, fmt.Errorf("invalid COUNT value: %w", err)
 			}
 		case rruleKeyInterval:
 			rule.Interval, err = strconv.Atoi(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid INTERVAL value: %w", err)
+				return nil, nil, fmt.Errorf("invalid INTERVAL value: %w", err)
 			}
 		case rruleKeyBySecond:
 			rule.BySecond, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYSECOND value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYSECOND value: %w", err)
 			}
 		case rruleKeyByMinute:
 			rule.ByMinute, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYMINUTE value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYMINUTE value: %w", err)
 			}
 		case rruleKeyByHour:
 			rule.ByHour, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYHOUR value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYHOUR value: %w", err)
 			}
 		case rruleKeyByDay:
 			rule.ByDay, err = parseWeekdayNumList(upperASCIIToken(value))
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYDAY value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYDAY value: %w", err)
 			}
 		case rruleKeyByMonthDay:
 			rule.ByMonthDay, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYMONTHDAY value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYMONTHDAY value: %w", err)
 			}
 		case rruleKeyByYearDay:
 			rule.ByYearDay, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYYEARDAY value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYYEARDAY value: %w", err)
 			}
 		case rruleKeyByWeekNo:
 			rule.ByWeekNo, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYWEEKNO value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYWEEKNO value: %w", err)
 			}
 		case rruleKeyByMonth:
 			rule.ByMonth, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYMONTH value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYMONTH value: %w", err)
 			}
 		case rruleKeyBySetPos:
 			rule.BySetPos, err = parseIntList(value)
 			if err != nil {
-				return nil, fmt.Errorf("invalid BYSETPOS value: %w", err)
+				return nil, nil, fmt.Errorf("invalid BYSETPOS value: %w", err)
 			}
 		case rruleKeyWkst:
 			rule.Wkst = Weekday(upperASCIIToken(value))
 			if !isValidWeekday(rule.Wkst) {
-				return nil, fmt.Errorf("invalid WKST value: %q", value)
+				return nil, nil, fmt.Errorf("invalid WKST value: %q", value)
 			}
 		default:
 			// RFC 5545 says implementations SHOULD ignore unrecognized properties.
@@ -190,33 +203,30 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 	}
 
 	if rule.Freq == "" {
-		return nil, fmt.Errorf("RRULE missing required FREQ")
+		return nil, nil, fmt.Errorf("RRULE missing required FREQ")
 	}
 
-	return rule, nil
+	return rule, untilTV, nil
 }
 
 // String serializes the RecurrenceRule back to RRULE value format (without "RRULE:" prefix).
 func (r *RecurrenceRule) String() string {
 	var untilPart string
 	if !r.Until.IsZero() {
-		switch {
-		case r.UntilDateOnly:
+		if r.UntilDateOnly {
 			untilPart = r.Until.Format(icalDateFormatLocal)
-		case r.UntilFloating:
-			untilPart = r.Until.Format(icalTimestampFormatLocal)
-		default:
+		} else {
 			untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
 		}
 	}
 	return r.formatWithUntil(untilPart)
 }
 
-// StringForStart serializes the RecurrenceRule after validating that UNTIL matches
-// the DTSTART value form per RFC 5545 §3.3.10 and RFC 5545 Erratum 4414:
+// StringForStart serializes the RecurrenceRule after validating and adapting
+// UNTIL to match the DTSTART value form per RFC 5545 §3.3.10 and Erratum 4414:
 //   - CivilDate start requires date-only UNTIL (YYYYMMDD)
-//   - FloatingDateTime start requires floating UNTIL (YYYYMMDDTHHMMSS)
-//   - UTCDateTime or ZonedDateTime start requires UTC UNTIL (YYYYMMDDTHHMMSSZ)
+//   - FloatingDateTime start requires non-date-only UNTIL formatted as floating DATE-TIME (YYYYMMDDTHHMMSS)
+//   - UTCDateTime or ZonedDateTime start requires non-date-only UNTIL formatted as UTC DATE-TIME (YYYYMMDDTHHMMSSZ)
 func (r *RecurrenceRule) StringForStart(start TemporalValue) (string, error) {
 	if r == nil {
 		return "", ErrInvalidOpArg
@@ -233,13 +243,13 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue) (string, error) {
 			}
 			untilPart = r.Until.Format(icalDateFormatLocal)
 		case FloatingDateTime, *FloatingDateTime:
-			if r.UntilDateOnly || !r.UntilFloating {
-				return "", fmt.Errorf("%w: UNTIL must be floating DATE-TIME when DTSTART is floating", ErrInvalidValueType)
+			if r.UntilDateOnly {
+				return "", fmt.Errorf("%w: UNTIL must not be date-only when DTSTART is floating DATE-TIME", ErrInvalidValueType)
 			}
 			untilPart = r.Until.Format(icalTimestampFormatLocal)
 		case UTCDateTime, *UTCDateTime, ZonedDateTime, *ZonedDateTime:
-			if r.UntilDateOnly || r.UntilFloating {
-				return "", fmt.Errorf("%w: UNTIL must be UTC DATE-TIME when DTSTART is UTC or zoned", ErrInvalidValueType)
+			if r.UntilDateOnly {
+				return "", fmt.Errorf("%w: UNTIL must not be date-only when DTSTART is UTC or zoned DATE-TIME", ErrInvalidValueType)
 			}
 			untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
 		default:
@@ -249,8 +259,8 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue) (string, error) {
 				}
 				untilPart = r.Until.Format(icalDateFormatLocal)
 			} else {
-				if r.UntilDateOnly || r.UntilFloating {
-					return "", fmt.Errorf("%w: UNTIL must be UTC DATE-TIME", ErrInvalidValueType)
+				if r.UntilDateOnly {
+					return "", fmt.Errorf("%w: UNTIL must not be date-only when DTSTART is DATE-TIME", ErrInvalidValueType)
 				}
 				untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
 			}
@@ -320,25 +330,28 @@ func isValidFrequency(f Frequency) bool {
 	return false
 }
 
-func parseRecurrenceTime(s string) (t time.Time, dateOnly bool, floating bool, err error) {
+func parseRecurrenceTime(s string) (t time.Time, dateOnly bool, tv TemporalValue, err error) {
 	s = upperASCIIToken(s)
 	// Try datetime with UTC (20060102T150405Z)
 	if parsed, err := time.ParseInLocation(icalTimestampFormatUtc, s, time.UTC); err == nil {
-		return parsed, false, false, nil
+		return parsed, false, UTCDateTime{Time: parsed}, nil
 	}
 	// Try date only with UTC (20060102Z)
 	if parsed, err := time.ParseInLocation(icalDateFormatUtc, s, time.UTC); err == nil {
-		return parsed, true, false, nil
+		return parsed, true, CivilDate{Year: parsed.Year(), Month: parsed.Month(), Day: parsed.Day()}, nil
 	}
 	// Try date only without timezone (20060102)
 	if parsed, err := time.ParseInLocation(icalDateFormatLocal, s, time.UTC); err == nil {
-		return parsed, true, false, nil
+		return parsed, true, CivilDate{Year: parsed.Year(), Month: parsed.Month(), Day: parsed.Day()}, nil
 	}
 	// Try floating datetime without UTC (20060102T150405)
 	if parsed, err := time.ParseInLocation(icalTimestampFormatLocal, s, time.UTC); err == nil {
-		return parsed, false, true, nil
+		return parsed, false, FloatingDateTime{
+			Year: parsed.Year(), Month: parsed.Month(), Day: parsed.Day(),
+			Hour: parsed.Hour(), Minute: parsed.Minute(), Second: parsed.Second(),
+		}, nil
 	}
-	return time.Time{}, false, false, fmt.Errorf("cannot parse time %q", s)
+	return time.Time{}, false, nil, fmt.Errorf("cannot parse time %q", s)
 }
 
 func parseIntList(s string) ([]int, error) {

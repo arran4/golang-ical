@@ -39,7 +39,7 @@ func TestControlCharPolicies(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "a?b?c", gotReplace)
 
-	// SerializeTo with RejectInvalidChars aborts on disallowed controls in TEXT or non-TEXT values.
+	// SerializeTo with WithStandardsSerialization rejects disallowed controls by default.
 	cal2 := NewCalendar()
 	e2 := cal2.AddEvent("reject")
 	e2.SetProperty(ComponentPropertyUrl, "https://example.com/\r\nX-FORGED:yes")
@@ -48,8 +48,13 @@ func TestControlCharPolicies(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrDisallowedControlChar)
 
-	// WithStandardsSerialization strips CR/LF from non-TEXT values to prevent line injection.
-	serialized := cal2.Serialize(WithStandardsSerialization())
+	out.Reset()
+	err = cal2.SerializeTo(&out, WithStandardsSerialization())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrDisallowedControlChar)
+
+	// Explicit StripInvalidChars strips CR/LF from non-TEXT values to prevent line injection.
+	serialized := cal2.Serialize(WithStandardsSerialization(), WithInvalidCharHandler(StripInvalidChars))
 	assert.NotContains(t, serialized, "\r\nX-FORGED:yes")
 	assert.Contains(t, serialized, "URL:https://example.com/X-FORGED:yes\r\n")
 
@@ -98,33 +103,46 @@ func TestRFC6868ParametersRoundTripAndMemory(t *testing.T) {
 	assert.NotContains(t, legacyOut, "^n")
 	assert.Contains(t, legacyOut, `CN=Smith\, Jane`)
 
-	// WithStandardsSerialization uses CRLF, strips controls, and encodes RFC 6868.
+	// WithStandardsSerialization rejects disallowed controls (\x00, \x07) while normalizing line breaks and encoding RFC 6868.
 	calCtrl := NewCalendar()
 	eCtrl := calCtrl.AddEvent("std")
 	eCtrl.SetSummary("A\x00\r\nB")
 	eCtrl.AddAttendee("u@example.com", WithCN("O\"B\x07rien; Inc\nFloor 2"))
-	stdOut := calCtrl.Serialize(WithStandardsSerialization())
+	var stdBuf strings.Builder
+	err = calCtrl.SerializeTo(&stdBuf, WithStandardsSerialization())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrDisallowedControlChar)
+
+	// Clean values under WithStandardsSerialization use CRLF, normalized line breaks, and RFC 6868.
+	calClean := NewCalendar()
+	eClean := calClean.AddEvent("std-clean")
+	eClean.SetSummary("A\r\nB")
+	eClean.AddAttendee("u@example.com", WithCN("O\"Brien; Inc\nFloor 2"))
+	stdClean := calClean.Serialize(WithStandardsSerialization())
+	assert.Contains(t, stdClean, "SUMMARY:A\\nB\r\n")
+	assert.Contains(t, stdClean, "ATTENDEE;CN=\"O^'Brien; Inc^nFloor 2\":mailto:u@example.com\r\n")
+
+	// WithStandardsSerialization + explicit StripInvalidChars drops \x00 and \x07 while preserving \r\n->\n in TEXT.
+	stdOut := calCtrl.Serialize(WithStandardsSerialization(), WithInvalidCharHandler(StripInvalidChars))
 	assert.Contains(t, stdOut, "SUMMARY:A\\nB\r\n")
 	assert.Contains(t, stdOut, "ATTENDEE;CN=\"O^'Brien; Inc^nFloor 2\":mailto:u@example.com\r\n")
 }
 
 func TestTextListPreservedWithSanitization(t *testing.T) {
-	cal := NewCalendar()
-	ev := cal.AddEvent("cats")
-	ev.AddProperty(ComponentPropertyCategories, `Work\, Project,Personal,R\x00D`)
-	ev.AddProperty(ComponentPropertyResources, "Room\\;101\x07,Projector")
-
-	// Under WithStandardsSerialization, CATEGORIES/RESOURCES commas/escapes remain intact (#165),
-	// while disallowed control characters are still sanitized.
+	// Under WithStandardsSerialization, CATEGORIES/RESOURCES commas/escapes remain intact (#165).
 	ev2 := NewCalendar()
 	ev2.AddEvent("cats").SetProperty(ComponentPropertyCategories, `Work\, Project,Personal`)
 	out := ev2.Serialize(WithStandardsSerialization())
 	assert.Contains(t, out, `CATEGORIES:Work\, Project,Personal`+"\r\n")
 
+	// Disallowed controls reject under WithStandardsSerialization and strip when StripInvalidChars is explicitly selected.
 	cal3 := NewCalendar()
 	e3 := cal3.AddEvent("ctrl-cats")
 	e3.SetProperty(ComponentPropertyCategories, "A\x00\\,B,C\r\nD")
-	out3 := cal3.Serialize(WithStandardsSerialization())
+	var b3 strings.Builder
+	err := cal3.SerializeTo(&b3, WithStandardsSerialization())
+	assert.ErrorIs(t, err, ErrDisallowedControlChar)
+	out3 := cal3.Serialize(WithStandardsSerialization(), WithInvalidCharHandler(StripInvalidChars))
 	assert.Contains(t, out3, `CATEGORIES:A\,B,C\nD`+"\r\n")
 }
 
@@ -180,4 +198,191 @@ func TestIssue122AttachBinaryValueCase(t *testing.T) {
 
 	serialized := cal.Serialize(WithNewLineWindows)
 	assert.Contains(t, serialized, "ATTACH;ENCODING=BASE64;FMTTYPE=text/plain;VALUE=binary:SGVsbG8sIFdvcmxkIQ==")
+}
+
+func TestContextualInvalidCharHandlingAndStructuralChecks(t *testing.T) {
+	t.Run("InvalidCharContext metadata and contextual recovery", func(t *testing.T) {
+		cal := NewCalendar()
+		ev := cal.AddEvent("ctx-1")
+		ev.SetSummary("Hello\x00World")
+		ev.SetDescription("Desc\x07Body")
+		ev.AddAttendee("u@example.com", WithCN("Jane\x00Doe"))
+
+		var contexts []InvalidCharContext
+		handler := InvalidCharHandler(func(ctx InvalidCharContext) (string, error) {
+			contexts = append(contexts, ctx)
+			if PropertyDescription.Matches(ctx.PropertyName) {
+				return "", nil // strip disallowed control in DESCRIPTION
+			}
+			if ctx.Context == EncodingContextParameterValue && ParameterCn.Matches(ctx.ParameterName) {
+				return " ", nil // replace in CN parameter
+			}
+			return "", ErrDisallowedControlChar
+		})
+
+		var buf strings.Builder
+		err := cal.SerializeTo(&buf, WithInvalidCharHandler(handler))
+		assert.ErrorIs(t, err, ErrDisallowedControlChar) // UID didn't fail; SUMMARY failed
+
+		// Strip DESCRIPTION, reject UID/URL:
+		cal2 := NewCalendar()
+		ev2 := cal2.AddEvent("bad\x00uid")
+		ev2.SetDescription("Desc\x07OK")
+		var buf2 strings.Builder
+		err = cal2.SerializeTo(&buf2, WithInvalidCharHandler(handler))
+		assert.ErrorIs(t, err, ErrDisallowedControlChar)
+
+		// Capture full metadata for TEXT, TEXT_LIST, and PARAMETER_VALUE contexts.
+		contexts = nil
+		cal3 := NewCalendar()
+		ev3 := cal3.AddEvent("meta-1")
+		ev3.SetDescription("A\x07B")
+		ev3.AddProperty(ComponentPropertyCategories, "Cat1,Cat\x07Two")
+		ev3.AddAttendee("a@example.com", &KeyValues{Key: "CN", Value: []string{"First", "Sec\x07ond"}})
+		var buf3 strings.Builder
+		require.NoError(t, cal3.SerializeTo(&buf3, WithInvalidCharHandler(func(ctx InvalidCharContext) (string, error) {
+			contexts = append(contexts, ctx)
+			return "_", nil
+		}), WithNewLineWindows))
+
+		var sawDesc, sawCat, sawCN bool
+		for _, c := range contexts {
+			switch c.PropertyName {
+			case string(PropertyDescription):
+				sawDesc = true
+				assert.NotNil(t, c.Property)
+				assert.Equal(t, EncodingContextText, c.Context)
+				assert.Equal(t, ValueDataTypeText, c.ValueType)
+				assert.Equal(t, rune('\x07'), c.Rune)
+				assert.Equal(t, byte(0x07), c.Byte)
+				assert.Equal(t, 1, c.Offset)
+			case string(PropertyCategories):
+				sawCat = true
+				assert.Equal(t, EncodingContextTextList, c.Context)
+			case string(PropertyAttendee):
+				sawCN = true
+				assert.Equal(t, EncodingContextParameterValue, c.Context)
+				assert.Equal(t, "CN", c.ParameterName)
+				assert.Equal(t, 1, c.ValueIndex)
+			}
+		}
+		assert.True(t, sawDesc && sawCat && sawCN, "expected all three contexts, got %#v", contexts)
+	})
+
+	t.Run("RuneInvalidCharHandler adapter", func(t *testing.T) {
+		h := RuneInvalidCharHandler(func(r rune) (string, error) {
+			return "[X]", nil
+		})
+		got, err := ToTextWithOptions("a\x00b", WithInvalidCharHandler(h))
+		require.NoError(t, err)
+		assert.Equal(t, "a[X]b", got)
+	})
+
+	t.Run("grammar-aware replacement re-encoding and control rejection", func(t *testing.T) {
+		cal := NewCalendar()
+		ev := cal.AddEvent("repl-1")
+		ev.SetSummary("A\x00B")
+		ev.AddProperty(ComponentPropertyCategories, "Cat\x00One,CatTwo")
+		ev.AddAttendee("a@example.com", WithCN("Doe\x00John"))
+
+		var buf strings.Builder
+		err := cal.SerializeTo(&buf, WithInvalidCharHandler(ReplaceInvalidChars(",;\\\n:\"")), WithRFC6868Parameters(true), WithNewLineWindows)
+		require.NoError(t, err)
+		out := buf.String()
+		assert.Contains(t, out, `SUMMARY:A\,\;\\\n:"B`)
+		assert.Contains(t, out, `CATEGORIES:Cat\,\;\\\n:"One,CatTwo`)
+
+		// Parse back to verify syntax wasn't corrupted by replacement characters.
+		parsed, err := ParseCalendarWithOptions(strings.NewReader(out), WithRFC6868Parameters(true))
+		require.NoError(t, err)
+		pev := parsed.Events()[0]
+		assert.Equal(t, "A,;\\\n:\"B", pev.GetProperty(ComponentPropertySummary).Value)
+		assert.Equal(t, []string{"Doe,;\\\n:\"John"}, pev.GetProperty(ComponentPropertyAttendee).ICalParameters["CN"])
+
+		// Replacement containing disallowed control characters must be rejected.
+		var badBuf strings.Builder
+		err = cal.SerializeTo(&badBuf, WithInvalidCharHandler(ReplaceInvalidChars("\x07")))
+		assert.ErrorIs(t, err, ErrDisallowedControlChar)
+	})
+
+	t.Run("structural identifier sanitization and VALUE consistency", func(t *testing.T) {
+		calBadProp := NewCalendar()
+		calBadProp.AddEvent("p1").AddProperty(ComponentProperty("BAD\x00PROP"), "val")
+		var buf strings.Builder
+		assert.ErrorIs(t, calBadProp.SerializeTo(&buf, WithStandardsSerialization()), ErrDisallowedControlChar)
+		buf.Reset()
+		// Even replacing \x00 with invalid identifier chars like ":" must fail structural validation.
+		assert.ErrorIs(t, calBadProp.SerializeTo(&buf, WithInvalidCharHandler(ReplaceInvalidChars(":"))), ErrDisallowedControlChar)
+
+		calBadParam := NewCalendar()
+		calBadParam.AddEvent("p2").SetProperty(ComponentPropertySummary, "ok", &KeyValues{Key: "BAD PARAM", Value: []string{"x"}})
+		buf.Reset()
+		assert.ErrorIs(t, calBadParam.SerializeTo(&buf, WithStandardsSerialization()), ErrDisallowedControlChar)
+
+		// VALUE=TE\x00XT stripped to TEXT changes resolved value type -> ErrInvalidValueType.
+		calBadValue := NewCalendar()
+		calBadValue.AddEvent("v1").SetProperty(ComponentPropertyDtStart, "20250101", &KeyValues{Key: "VALUE", Value: []string{"DA\x00TE"}})
+		buf.Reset()
+		err := calBadValue.SerializeTo(&buf, WithInvalidCharHandler(StripInvalidChars))
+		assert.ErrorIs(t, err, ErrInvalidValueType)
+	})
+
+	t.Run("non-mutation of stored properties during serialization", func(t *testing.T) {
+		cal := NewCalendar()
+		ev := cal.AddEvent("immut-ser")
+		rawSummary := "Hello\x00\r\nWorld"
+		rawCN := "O\"Brien\x07\nInc"
+		ev.SetSummary(rawSummary)
+		ev.AddAttendee("a@example.com", WithCN(rawCN))
+
+		var b strings.Builder
+		_ = cal.SerializeTo(&b, WithInvalidCharHandler(RejectInvalidChars))
+		_ = cal.Serialize(WithInvalidCharHandler(StripInvalidChars), WithNormalizeLineBreaks(true), WithRFC6868Parameters(true))
+		_ = cal.Serialize(WithInvalidCharHandler(ReplaceInvalidChars("?")))
+
+		assert.Equal(t, rawSummary, ev.GetProperty(ComponentPropertySummary).Value)
+		assert.Equal(t, []string{rawCN}, ev.GetProperty(ComponentPropertyAttendee).ICalParameters["CN"])
+	})
+}
+
+func TestExtendedIssue7UnicodeFolding(t *testing.T) {
+	samples := []string{
+		strings.Repeat("é", 40),       // 2-byte UTF-8
+		strings.Repeat("予定会議", 20),    // 3-byte CJK
+		strings.Repeat("📅🎉🚀", 15),     // 4-byte emoji
+		strings.Repeat("e\u0301", 35), // combining acute accent
+		"ASCII-" + strings.Repeat("こんにちは", 8) + "-🌍-" + strings.Repeat("end", 10),
+	}
+
+	for _, maxLen := range []int{75, 12, 4, 1, 0} {
+		for idx, summary := range samples {
+			cal := NewCalendar()
+			cal.AddEvent("fold").SetSummary(summary)
+			out := cal.Serialize(WithLineLength(maxLen), WithNewLineWindows)
+
+			for _, line := range strings.Split(out, "\r\n") {
+				assert.True(t, utf8.ValidString(line), "sample=%d maxLen=%d invalid UTF-8: %q", idx, maxLen, line)
+				if maxLen >= 5 && !strings.HasPrefix(line, "BEGIN:") && !strings.HasPrefix(line, "END:") {
+					// Folded content lines never split UTF-8 runes and stay within maxLen when maxLen >= 1 (leading space) + 4 (max UTF-8 bytes).
+					assert.LessOrEqual(t, len(line), maxLen, "sample=%d maxLen=%d line too long: %q", idx, maxLen, line)
+				}
+			}
+
+			// Parse back and verify exact round-trip across repeated serialize/parse cycles.
+			p1, err := ParseCalendar(strings.NewReader(out))
+			require.NoError(t, err)
+			assert.Equal(t, summary, p1.Events()[0].GetProperty(ComponentPropertySummary).Value)
+
+			out2 := p1.Serialize(WithLineLength(maxLen), WithNewLineWindows)
+			p2, err := ParseCalendar(strings.NewReader(out2))
+			require.NoError(t, err)
+			assert.Equal(t, summary, p2.Events()[0].GetProperty(ComponentPropertySummary).Value)
+		}
+	}
+
+	// Verify both SPACE and HTAB continuation whitespace unfold cleanly.
+	raw := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Fold//EN\r\nBEGIN:VEVENT\r\nUID:tab-fold\r\nSUMMARY:Hello\r\n\t World\r\n !\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	parsed, err := ParseCalendar(strings.NewReader(raw))
+	require.NoError(t, err)
+	assert.Equal(t, "Hello World!", parsed.Events()[0].GetProperty(ComponentPropertySummary).Value)
 }

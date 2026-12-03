@@ -251,4 +251,33 @@ func TestPeriodOptionPropagationAndValidation(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("Duration validation overflow and non-mutation on SetDurationValue", func(t *testing.T) {
+		mixed := Duration{Days: 1, Clock: -time.Hour}
+		assert.ErrorIs(t, mixed.Validate(), ErrInvalidDuration)
+		_, err := mixed.CheckedTimeDuration()
+		assert.ErrorIs(t, err, ErrInvalidDuration)
+		assert.Equal(t, 23*time.Hour, mixed.TimeDuration())
+		assert.False(t, mixed.IsNegative())
+
+		mixedNeg := Duration{Days: -1, Clock: time.Hour}
+		assert.True(t, mixedNeg.IsNegative())
+		assert.Equal(t, -23*time.Hour, mixedNeg.TimeDuration())
+
+		huge := Duration{Days: 200000}
+		_, err = huge.CheckedTimeDuration()
+		assert.ErrorIs(t, err, ErrDurationOverflow)
+		assert.Equal(t, time.Duration(1<<63-1), huge.TimeDuration())
+
+		hugeNeg := Duration{Days: -200000}
+		_, err = hugeNeg.CheckedTimeDuration()
+		assert.ErrorIs(t, err, ErrDurationOverflow)
+		assert.Equal(t, time.Duration(-1<<63), hugeNeg.TimeDuration())
+
+		ev := NewEvent("dur-immut")
+		require.NoError(t, ev.SetDurationValue(Duration{Clock: 30 * time.Minute}))
+		err = ev.SetDurationValue(mixed)
+		assert.ErrorIs(t, err, ErrInvalidDuration)
+		assert.Equal(t, "PT30M", ev.GetProperty(ComponentPropertyDuration).Value)
+	})
 }

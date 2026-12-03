@@ -104,13 +104,14 @@ func (f FloatingDateTime) String() string {
 }
 
 // ResolveTime projects the floating wall-clock date/time into the resolved
-// fallback location (per-call fallback -> component fallback -> calendar fallback -> time.Local).
+// fallback location (per-call fallback -> component fallback -> calendar fallback -> time.Local)
+// using RFC 5545 §3.3.5 DST gap and fold rules.
 func (f FloatingDateTime) ResolveTime(ops ...any) (time.Time, error) {
 	cfg, err := parseTemporalOptions(ops...)
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Date(f.Year, f.Month, f.Day, f.Hour, f.Minute, f.Second, 0, cfg.effectiveFallback()), nil
+	return resolveLocalWallClock(f.Year, f.Month, f.Day, f.Hour, f.Minute, f.Second, cfg.effectiveFallback()), nil
 }
 
 // InLocation associates this floating wall-clock time with an explicit TZID and location.
@@ -192,7 +193,40 @@ func (z ZonedDateTime) ResolveTime(ops ...any) (time.Time, error) {
 			return time.Time{}, err
 		}
 	}
-	return time.Date(z.Year, z.Month, z.Day, z.Hour, z.Minute, z.Second, 0, loc), nil
+	return resolveLocalWallClock(z.Year, z.Month, z.Day, z.Hour, z.Minute, z.Second, loc), nil
+}
+
+// resolveLocalWallClock resolves wall-clock time in loc following RFC 5545 §3.3.5:
+//   - On a fall-back fold (repeated local time), it returns the first occurrence
+//     (earliest UTC instant).
+//   - On a spring-forward gap (non-existent local time), it interprets the wall
+//     clock using the UTC offset active immediately before the transition.
+func resolveLocalWallClock(year int, month time.Month, day, hour, minute, second int, loc *time.Location) time.Time {
+	if loc == nil {
+		loc = time.UTC
+	}
+	t := time.Date(year, month, day, hour, minute, second, 0, loc)
+
+	// Spring-forward gap: Go's time.Date shifts backward into the pre-transition offset.
+	if t.Year() != year || t.Month() != month || t.Day() != day ||
+		t.Hour() != hour || t.Minute() != minute || t.Second() != second {
+		_, preOffset := t.Zone()
+		return time.Date(year, month, day, hour, minute, second, 0, time.FixedZone("", preOffset)).In(loc)
+	}
+
+	// Fall-back fold: check whether an earlier UTC instant maps to the exact same wall clock.
+	before := t.Add(-24 * time.Hour)
+	_, beforeOffset := before.Zone()
+	_, curOffset := t.Zone()
+	if beforeOffset > curOffset {
+		earlier := t.Add(-time.Duration(beforeOffset-curOffset) * time.Second)
+		if earlier.Year() == year && earlier.Month() == month && earlier.Day() == day &&
+			earlier.Hour() == hour && earlier.Minute() == minute && earlier.Second() == second {
+			return earlier
+		}
+	}
+
+	return t
 }
 
 type temporalOptions struct {
@@ -457,10 +491,15 @@ func parseTimeValue(timeVal string, params map[string][]string, expectAllDay boo
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "Z":
 		return time.ParseInLocation(icalTimestampFormatUtc, timeVal, time.UTC)
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "":
-		if propLoc == nil {
-			return time.ParseInLocation(icalTimestampFormatLocal, timeVal, fallback)
+		loc := fallback
+		if propLoc != nil {
+			loc = propLoc
 		}
-		return time.ParseInLocation(icalTimestampFormatLocal, timeVal, propLoc)
+		parsed, err := time.ParseInLocation(icalTimestampFormatLocal, timeVal, time.UTC)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return resolveLocalWallClock(parsed.Year(), parsed.Month(), parsed.Day(), parsed.Hour(), parsed.Minute(), parsed.Second(), loc), nil
 	case grp1len > 0 && grp3len == 0 && tOrZGrp == "Z" && zGrp == "":
 		if cfg.strict {
 			return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButNotSupported, timeVal)

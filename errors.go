@@ -161,6 +161,8 @@ var (
 
 	// ErrInvalidDuration aliases ErrorInvalidICalDuration for unified duration errors.
 	ErrInvalidDuration = ErrorInvalidICalDuration
+	// ErrDurationOverflow reports a duration whose elapsed time exceeds time.Duration range.
+	ErrDurationOverflow = errors.New("duration overflows time.Duration")
 	// ErrConflictingDurationAndEnd reports a component specifying both DTEND and DURATION.
 	ErrConflictingDurationAndEnd = errors.New("component specifies both DTEND and DURATION")
 	// ErrRecurrenceEvaluationUnsupported reports a recurring event without an evaluator or BaseOccurrenceOnly.

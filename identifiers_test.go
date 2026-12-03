@@ -233,4 +233,110 @@ func TestPropertyOperationsCaseAndPreservation(t *testing.T) {
 		assert.Equal(t, "New", got.Value)
 		assert.Equal(t, []string{"en"}, got.ICalParameters["LANGUAGE"])
 	})
+
+	t.Run("parse-time and serialize-time ambiguity policies and resolver", func(t *testing.T) {
+		cl := ContentLine(`SUMMARY;VALUE=TEXT;value=DATE:Hello\, World`)
+
+		// Parse-time AmbiguityPreserveOpaque keeps raw opaque Value without FromText unescaping.
+		opaqueProp, err := ParsePropertyWithOptions(cl, AmbiguityPreserveOpaque)
+		require.NoError(t, err)
+		assert.Equal(t, `Hello\, World`, opaqueProp.Value)
+
+		// Default parses TEXT and unescapes; AmbiguityReject fails on contradictory VALUE.
+		_, err = ParsePropertyWithOptions(cl, AmbiguityReject)
+		assert.ErrorIs(t, err, ErrAmbiguousParameter)
+
+		// Custom ParameterResolver overrides at parse time and serialize time.
+		cal := NewCalendar()
+		ev := cal.AddEvent("ambig")
+		ev.Properties = append(ev.Properties, IANAProperty{
+			BaseProperty{
+				IANAToken: "DTSTART",
+				Value:     "20250101",
+				ICalParameters: map[string][]string{
+					"VALUE": {"TEXT"},
+					"value": {"DATE"},
+				},
+			},
+		})
+		var buf strings.Builder
+		err = cal.SerializeTo(&buf, AmbiguityReject)
+		assert.ErrorIs(t, err, ErrAmbiguousParameter)
+
+		buf.Reset()
+		resolver := ParameterResolver(func(param Parameter, candidates map[string][]string) (string, []string, error) {
+			if param == ParameterValue {
+				return "VALUE", []string{"DATE"}, nil
+			}
+			for k, v := range candidates {
+				return k, v, nil
+			}
+			return string(param), nil, nil
+		})
+		require.NoError(t, cal.SerializeTo(&buf, resolver, WithNewLineWindows))
+		assert.Contains(t, buf.String(), "DTSTART;VALUE=TEXT;value=DATE:20250101\r\n")
+
+		// Serialize-time ParameterResolver also controls resolved TEXT escaping vs non-TEXT on ambiguous VALUE.
+		calSum := NewCalendar()
+		calSum.AddEvent("sum-ambig").Properties = append(calSum.AddEvent("unused").Properties[:0], IANAProperty{
+			BaseProperty{
+				IANAToken: "SUMMARY",
+				Value:     "A,B",
+				ICalParameters: map[string][]string{
+					"VALUE": {"TEXT"},
+					"value": {"DATE"},
+				},
+			},
+		})
+		var sbText, sbDate strings.Builder
+		resText := ParameterResolver(func(param Parameter, _ map[string][]string) (string, []string, error) {
+			return string(param), []string{"TEXT"}, nil
+		})
+		resDate := ParameterResolver(func(param Parameter, _ map[string][]string) (string, []string, error) {
+			return string(param), []string{"DATE"}, nil
+		})
+		require.NoError(t, calSum.SerializeTo(&sbText, resText, WithNewLineWindows))
+		require.NoError(t, calSum.SerializeTo(&sbDate, resDate, WithNewLineWindows))
+		assert.Contains(t, sbText.String(), `A\,B`)
+		assert.Contains(t, sbDate.String(), `A,B`)
+		assert.NotContains(t, sbDate.String(), `A\,B`)
+	})
+
+	t.Run("ordered IdentifierMatchers precedence and ReplacePropertyWithOptions", func(t *testing.T) {
+		ev := NewEvent("ord")
+		ev.AddProperty("summary", "first-lower")
+		ev.AddProperty("SUMMARY", "second-exact")
+
+		// Default precedence picks ExactIdentifierMatch ("second-exact") before ASCIIIdentifierMatch.
+		assert.Equal(t, "second-exact", ev.GetProperty(ComponentPropertySummary).Value)
+
+		// OrderedIdentifierMatchers reversing precedence picks folded first entry instead.
+		reversed := OrderedIdentifierMatchers(ASCIIIdentifierMatch, ExactIdentifierMatch)
+		p := ev.GetPropertyWithOptions(ComponentPropertySummary, reversed)
+		require.NotNil(t, p)
+		assert.Equal(t, "first-lower", p.Value)
+
+		// ReplacePropertyWithOptions replaces all matching entries while returning old values.
+		old, err := ev.ReplacePropertyWithOptions(ComponentPropertySummary, "uniform")
+		require.NoError(t, err)
+		assert.Len(t, old, 2)
+		all := ev.GetProperties(ComponentPropertySummary)
+		require.Len(t, all, 1)
+		assert.Equal(t, "uniform", all[0].Value)
+	})
+
+	t.Run("parameter name matching does not flatten non-ASCII or arbitrary values", func(t *testing.T) {
+		p := BaseProperty{
+			IANAToken: "ATTENDEE",
+			Value:     "mailto:a@example.com",
+			ICalParameters: map[string][]string{
+				"cn":  {"MixedCase Value"},
+				"X-ß": {"ä"},
+			},
+		}
+		assert.True(t, ParameterCn.Matches("cn"))
+		assert.False(t, ComponentProperty("X-SS").Matches("X-ß"))
+		// Parameter values keep their exact case and bytes.
+		assert.Equal(t, []string{"MixedCase Value"}, p.ICalParameters["cn"])
+	})
 }
