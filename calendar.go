@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"image/color"
 	"io"
 	"net/http"
 	"strings"
@@ -170,7 +169,7 @@ func (cp ComponentProperty) Multiple(c Component) bool {
 }
 
 func ComponentPropertyExtended(s string) ComponentProperty {
-	return ComponentProperty("X-" + strings.TrimPrefix("X-", s))
+	return ComponentProperty("X-" + strings.TrimPrefix(s, "X-"))
 }
 
 type Property string
@@ -611,14 +610,6 @@ func (cal *Calendar) SetName(s string, params ...PropertyParameter) {
 
 func (cal *Calendar) SetColor(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyColor, s, params...)
-}
-
-func (cal *Calendar) SetColorFromColor(c color.Color, params ...PropertyParameter) {
-	cal.setProperty(PropertyColor, string(ClosestColorNameFromColor(c)), params...)
-}
-
-func (cal *Calendar) SetColorFromColorName(c ColorName, params ...PropertyParameter) {
-	cal.setProperty(PropertyColor, string(c), params...)
 }
 
 // SetXWRCalName sets X-WR-CALNAME.

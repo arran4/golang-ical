@@ -1,10 +1,11 @@
 package xapple
 
 import (
-	ical "github.com/arran4/golang-ical"
 	"image/color"
 	"strings"
 	"testing"
+
+	ical "github.com/arran4/golang-ical"
 )
 
 func TestAppleProperties(t *testing.T) {
@@ -34,7 +35,9 @@ func TestAppleProperties(t *testing.T) {
 
 func TestCalendarColorFromColor(t *testing.T) {
 	cal := ical.NewCalendar()
-	SetCalendarColorFromColor(cal, color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 255})
+	if err := SetCalendarColorFromColor(cal, color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 255}); err != nil {
+		t.Fatal(err)
+	}
 
 	if got := GetCalendarColorAsString(cal); got != "#123456" {
 		t.Fatalf("got %s, want #123456", got)
@@ -44,8 +47,8 @@ func TestCalendarColorFromColor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCalendarColorAsColor() error = %v", err)
 	}
-	if c != (color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 255}) {
-		t.Fatalf("got %v, want #123456 as color.RGBA", c)
+	if c != (color.NRGBA{R: 0x12, G: 0x34, B: 0x56, A: 255}) {
+		t.Fatalf("got %v, want #123456 as color.NRGBA", c)
 	}
 }
 
@@ -64,13 +67,43 @@ func TestParsedCalendarColor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetCalendarColorAsColor() error = %v", err)
 	}
-	if c != (color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 255}) {
-		t.Fatalf("got %v, want #123456 as color.RGBA", c)
+	if c != (color.NRGBA{R: 0x12, G: 0x34, B: 0x56, A: 255}) {
+		t.Fatalf("got %v, want #123456 as color.NRGBA", c)
 	}
 }
 
 func TestCalendarColorMissing(t *testing.T) {
 	if _, err := GetCalendarColorAsColor(ical.NewCalendar()); err == nil {
 		t.Fatal("expected missing calendar color error")
+	}
+}
+
+func TestCalendarColorAlphaAndIndependentProperties(t *testing.T) {
+	cal := ical.NewCalendar()
+	cal.SetColor("red")
+	want := color.NRGBA{R: 0x12, G: 0x34, B: 0x56, A: 0x80}
+	if err := SetCalendarColorFromColor(cal, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := GetCalendarColorAsString(cal); got != "#12345680" {
+		t.Fatalf("got %q, want #12345680", got)
+	}
+	if err := SetCalendarColorFromColor(cal, nil); err == nil {
+		t.Fatal("expected nil color error")
+	}
+	if cal.GetColorAsString() != "red" || GetCalendarColorAsString(cal) != "#12345680" {
+		t.Fatal("unexpected modification to color properties")
+	}
+	parsed, err := ical.ParseCalendar(strings.NewReader(cal.Serialize()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := GetCalendarColorAsColor(parsed)
+	if err != nil || got != want {
+		t.Fatalf("got %v, %v; want %v", got, err, want)
+	}
+	SetCalendarColor(cal, "#nothex")
+	if _, err := GetCalendarColorAsColor(cal); err == nil {
+		t.Fatal("expected malformed hex error")
 	}
 }

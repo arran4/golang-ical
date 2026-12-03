@@ -71,6 +71,47 @@ When to use which constructor:
 
 Use `NewCalendarFor(service)` when you publish ICS from multiple applications/tenants and want each feed to identify its producer via `PRODID` while still using library defaults.
 
+### Calendar colors
+
+The standard `COLOR` property ([RFC 7986 §5.9](https://www.rfc-editor.org/rfc/rfc7986#section-5.9)) uses CSS3 color names. Set it directly on a calendar or component:
+
+```go
+cal.SetColor("cornflowerblue")
+event.SetColor("cornflowerblue")
+```
+
+For vendor-specific hexadecimal calendar colors, use the Apple extension:
+
+```go
+import "github.com/arran4/golang-ical/extensions/xapple"
+
+// Inside your function:
+xapple.SetCalendarColor(cal, "#6495ed")
+```
+
+Both properties can coexist; setting one does not change the other. Raw string accessors preserve the supplied values. For optional conversion, [helpers/color](https://pkg.go.dev/github.com/arran4/golang-ical/helpers/color) provides hexadecimal formatting/parsing and exact name lookup without bundling a palette or introducing third-party dependencies.
+
+Applications that need named colors should use [golang.org/x/image/colornames](https://pkg.go.dev/golang.org/x/image/colornames), which supplies a lowercase name-to-`color.RGBA` map and individual named values. For example, inside a function returning an error:
+
+```go
+import (
+    icalcolor "github.com/arran4/golang-ical/helpers/color"
+    "github.com/arran4/golang-ical/extensions/xapple"
+    "golang.org/x/image/colornames"
+)
+
+// Inside your function:
+if name, ok := icalcolor.ExactName(colornames.Cornflowerblue, colornames.Map); ok {
+    cal.SetColor(name)
+}
+if err := xapple.SetCalendarColorFromColor(cal, colornames.Cornflowerblue); err != nil {
+    return err
+}
+c, ok := icalcolor.LookupName(cal.GetColorAsString(), colornames.Map)
+```
+
+The application supplies its own palette; there is no x/image dependency in golang-ical. Exact lookup does not approximate colors and chooses the lexicographically first name for equivalent values. For arbitrary colors with no exact name, choose a suitable fallback explicitly or use the Apple hexadecimal property. The hexadecimal helpers support six-digit RGB and eight-digit RGBA (alpha last), converting Go colors to 8-bit non-premultiplied channels. The string setter remains available for other vendor-specific values.
+
 ### Adding Reminders (VALARM)
 
 To attach a reminder/alarm to an event, create a `VALARM` component and add it to the event:
