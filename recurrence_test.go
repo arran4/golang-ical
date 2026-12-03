@@ -279,6 +279,126 @@ func TestRecurrenceRuleString(t *testing.T) {
 	}
 }
 
+func TestRecurrenceRuleStringUntilIsUTC(t *testing.T) {
+	// UNTIL is written with a literal "Z", so a non-UTC Until has to be
+	// converted rather than formatted in place (RFC 5545 3.3.10).
+	jst := time.FixedZone("JST", 9*60*60)
+	until := time.Date(2026, 3, 1, 10, 0, 0, 0, jst)
+
+	r := &RecurrenceRule{Freq: FrequencyDaily, Until: until}
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20260301T010000Z", r.String())
+
+	back, err := ParseRecurrenceRule(r.String())
+	require.NoError(t, err)
+	assert.True(t, back.Until.Equal(until),
+		"round trip moved the instant: got %s, want %s", back.Until.UTC(), until.UTC())
+	assert.False(t, back.UntilDateOnly)
+	assert.False(t, back.UntilFloating)
+}
+
+func TestRecurrenceRuleUntilFloatingAndStringForStart(t *testing.T) {
+	t.Run("floating UNTIL round-trips without Z", func(t *testing.T) {
+		raw := "FREQ=WEEKLY;UNTIL=20260301T100000"
+		r, err := ParseRecurrenceRule(raw)
+		require.NoError(t, err)
+		assert.False(t, r.UntilDateOnly)
+		assert.True(t, r.UntilFloating)
+		assert.Equal(t, raw, r.String())
+	})
+
+	t.Run("date-only UNTIL preserves wall-clock across offsets", func(t *testing.T) {
+		ny := time.FixedZone("EST", -5*3600)
+		r := &RecurrenceRule{
+			Freq:          FrequencyDaily,
+			Until:         time.Date(2026, 3, 1, 0, 0, 0, 0, ny),
+			UntilDateOnly: true,
+		}
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260301", r.String())
+	})
+
+	t.Run("StringForStart validates RFC 5545 3.3.10 and Erratum 4414", func(t *testing.T) {
+		dateStart := CivilDate{Year: 2026, Month: time.March, Day: 1}
+		floatStart := FloatingDateTime{Year: 2026, Month: time.March, Day: 1, Hour: 9}
+		utcStart := UTCDateTime{Time: time.Date(2026, time.March, 1, 9, 0, 0, 0, time.UTC)}
+		jst := time.FixedZone("JST", 9*3600)
+		zonedStart := ZonedDateTime{
+			Year: 2026, Month: time.March, Day: 1, Hour: 9,
+			TZID: "Asia/Tokyo", Location: jst,
+		}
+
+		dateRule := &RecurrenceRule{
+			Freq:          FrequencyDaily,
+			Until:         time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC),
+			UntilDateOnly: true,
+		}
+		floatRule := &RecurrenceRule{
+			Freq:          FrequencyDaily,
+			Until:         time.Date(2026, 4, 1, 9, 0, 0, 0, jst),
+			UntilFloating: true,
+		}
+		utcRule := &RecurrenceRule{
+			Freq:  FrequencyDaily,
+			Until: time.Date(2026, 4, 1, 9, 0, 0, 0, jst),
+		}
+		noUntilRule := &RecurrenceRule{Freq: FrequencyDaily, Count: 5}
+
+		got, err := dateRule.StringForStart(dateStart)
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260401", got)
+
+		got, err = floatRule.StringForStart(floatStart)
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260401T090000", got)
+
+		got, err = utcRule.StringForStart(utcStart)
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260401T000000Z", got)
+
+		got, err = utcRule.StringForStart(zonedStart)
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260401T000000Z", got)
+
+		for _, tc := range []struct {
+			name  string
+			rule  *RecurrenceRule
+			start TemporalValue
+		}{
+			{"nil start", utcRule, nil},
+			{"date start with utc until", utcRule, dateStart},
+			{"date start with floating until", floatRule, dateStart},
+			{"floating start with date until", dateRule, floatStart},
+			{"floating start with utc until", utcRule, floatStart},
+			{"utc start with date until", dateRule, utcStart},
+			{"utc start with floating until", floatRule, utcStart},
+			{"zoned start with date until", dateRule, zonedStart},
+			{"zoned start with floating until", floatRule, zonedStart},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := tc.rule.StringForStart(tc.start)
+				require.Error(t, err)
+			})
+		}
+
+		for _, s := range []TemporalValue{dateStart, floatStart, utcStart, zonedStart} {
+			got, err := noUntilRule.StringForStart(s)
+			require.NoError(t, err)
+			assert.Equal(t, "FREQ=DAILY;COUNT=5", got)
+		}
+	})
+
+	t.Run("GetRRules does not mutate stored RRULE property text", func(t *testing.T) {
+		ev := NewEvent("rrule-immut")
+		const raw = "freq=daily;until=20260301t100000;interval=2"
+		ev.AddRrule(raw)
+
+		rules, err := ev.GetRRules()
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+		assert.True(t, rules[0].UntilFloating)
+		assert.Equal(t, raw, ev.GetProperty(ComponentPropertyRrule).Value)
+	})
+}
+
 func TestGetRRules(t *testing.T) {
 	event := NewEvent("test-rrule")
 	event.AddRrule("FREQ=YEARLY;BYMONTH=10;BYDAY=-1SU")

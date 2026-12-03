@@ -78,6 +78,7 @@ type RecurrenceRule struct {
 	Freq          Frequency
 	Until         time.Time // zero value if unset
 	UntilDateOnly bool      // true when UNTIL was parsed from a date-only value (no time component)
+	UntilFloating bool      // true when UNTIL was parsed from a floating DATE-TIME value (no "Z")
 	Count         int       // 0 if unset
 	Interval      int       // defaults to 1
 	BySecond      []int
@@ -118,7 +119,7 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 				return nil, fmt.Errorf("invalid FREQ value: %q", value)
 			}
 		case rruleKeyUntil:
-			rule.Until, rule.UntilDateOnly, err = parseRecurrenceTime(value)
+			rule.Until, rule.UntilDateOnly, rule.UntilFloating, err = parseRecurrenceTime(value)
 			if err != nil {
 				return nil, fmt.Errorf("invalid UNTIL value: %w", err)
 			}
@@ -197,16 +198,74 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 
 // String serializes the RecurrenceRule back to RRULE value format (without "RRULE:" prefix).
 func (r *RecurrenceRule) String() string {
+	var untilPart string
+	if !r.Until.IsZero() {
+		switch {
+		case r.UntilDateOnly:
+			untilPart = r.Until.Format(icalDateFormatLocal)
+		case r.UntilFloating:
+			untilPart = r.Until.Format(icalTimestampFormatLocal)
+		default:
+			untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
+		}
+	}
+	return r.formatWithUntil(untilPart)
+}
+
+// StringForStart serializes the RecurrenceRule after validating that UNTIL matches
+// the DTSTART value form per RFC 5545 §3.3.10 and RFC 5545 Erratum 4414:
+//   - CivilDate start requires date-only UNTIL (YYYYMMDD)
+//   - FloatingDateTime start requires floating UNTIL (YYYYMMDDTHHMMSS)
+//   - UTCDateTime or ZonedDateTime start requires UTC UNTIL (YYYYMMDDTHHMMSSZ)
+func (r *RecurrenceRule) StringForStart(start TemporalValue) (string, error) {
+	if r == nil {
+		return "", ErrInvalidOpArg
+	}
+	if start == nil {
+		return "", fmt.Errorf("%w: nil DTSTART TemporalValue", ErrInvalidOpArg)
+	}
+	var untilPart string
+	if !r.Until.IsZero() {
+		switch start.(type) {
+		case CivilDate:
+			if !r.UntilDateOnly {
+				return "", fmt.Errorf("%w: UNTIL must be date-only when DTSTART is DATE", ErrInvalidValueType)
+			}
+			untilPart = r.Until.Format(icalDateFormatLocal)
+		case FloatingDateTime, *FloatingDateTime:
+			if r.UntilDateOnly || !r.UntilFloating {
+				return "", fmt.Errorf("%w: UNTIL must be floating DATE-TIME when DTSTART is floating", ErrInvalidValueType)
+			}
+			untilPart = r.Until.Format(icalTimestampFormatLocal)
+		case UTCDateTime, *UTCDateTime, ZonedDateTime, *ZonedDateTime:
+			if r.UntilDateOnly || r.UntilFloating {
+				return "", fmt.Errorf("%w: UNTIL must be UTC DATE-TIME when DTSTART is UTC or zoned", ErrInvalidValueType)
+			}
+			untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
+		default:
+			if start.ValueType() == ValueDataTypeDate {
+				if !r.UntilDateOnly {
+					return "", fmt.Errorf("%w: UNTIL must be date-only when DTSTART is DATE", ErrInvalidValueType)
+				}
+				untilPart = r.Until.Format(icalDateFormatLocal)
+			} else {
+				if r.UntilDateOnly || r.UntilFloating {
+					return "", fmt.Errorf("%w: UNTIL must be UTC DATE-TIME", ErrInvalidValueType)
+				}
+				untilPart = r.Until.UTC().Format(icalTimestampFormatUtc)
+			}
+		}
+	}
+	return r.formatWithUntil(untilPart), nil
+}
+
+func (r *RecurrenceRule) formatWithUntil(untilPart string) string {
 	var parts []string
 
 	parts = append(parts, "FREQ="+string(r.Freq))
 
-	if !r.Until.IsZero() {
-		if r.UntilDateOnly {
-			parts = append(parts, "UNTIL="+r.Until.Format(icalDateFormatLocal))
-		} else {
-			parts = append(parts, "UNTIL="+r.Until.Format(icalTimestampFormatUtc))
-		}
+	if untilPart != "" {
+		parts = append(parts, "UNTIL="+untilPart)
 	}
 	if r.Count != 0 {
 		parts = append(parts, "COUNT="+strconv.Itoa(r.Count))
@@ -261,25 +320,25 @@ func isValidFrequency(f Frequency) bool {
 	return false
 }
 
-func parseRecurrenceTime(s string) (time.Time, bool, error) {
+func parseRecurrenceTime(s string) (t time.Time, dateOnly bool, floating bool, err error) {
 	s = upperASCIIToken(s)
 	// Try datetime with UTC (20060102T150405Z)
-	if t, err := time.Parse(icalTimestampFormatUtc, s); err == nil {
-		return t, false, nil
+	if parsed, err := time.ParseInLocation(icalTimestampFormatUtc, s, time.UTC); err == nil {
+		return parsed, false, false, nil
 	}
 	// Try date only with UTC (20060102Z)
-	if t, err := time.Parse(icalDateFormatUtc, s); err == nil {
-		return t, true, nil
+	if parsed, err := time.ParseInLocation(icalDateFormatUtc, s, time.UTC); err == nil {
+		return parsed, true, false, nil
 	}
 	// Try date only without timezone (20060102)
-	if t, err := time.Parse(icalDateFormatLocal, s); err == nil {
-		return t, true, nil
+	if parsed, err := time.ParseInLocation(icalDateFormatLocal, s, time.UTC); err == nil {
+		return parsed, true, false, nil
 	}
-	// Try datetime without UTC (20060102T150405)
-	if t, err := time.Parse(icalTimestampFormatLocal, s); err == nil {
-		return t, false, nil
+	// Try floating datetime without UTC (20060102T150405)
+	if parsed, err := time.ParseInLocation(icalTimestampFormatLocal, s, time.UTC); err == nil {
+		return parsed, false, true, nil
 	}
-	return time.Time{}, false, fmt.Errorf("cannot parse time %q", s)
+	return time.Time{}, false, false, fmt.Errorf("cannot parse time %q", s)
 }
 
 func parseIntList(s string) ([]int, error) {
