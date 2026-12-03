@@ -34,11 +34,12 @@ func TestTimezoneFallbackLegacyGetterSignatures(t *testing.T) {
 }
 
 const fallbackRegressionCalendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//fallback regression//EN\r\n" +
+	"BEGIN:VTIMEZONE\r\nTZID:Example/Custom\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0300\r\nTZOFFSETTO:+0300\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n" +
 	"BEGIN:VEVENT\r\nUID:floating\r\nDTSTAMP:20240101T000000Z\r\n" +
 	"DTSTART:20240115T090000\r\nDTEND:20240115T100000\r\n" +
-	"RDATE:20240116T090000,20240117T090000\r\nEXDATE:20240118T090000\r\n" +
+	"RRULE:FREQ=DAILY;COUNT=4\r\nRDATE:20240116T090000,20240117T090000\r\nEXDATE:20240118T090000\r\n" +
 	"END:VEVENT\r\n" +
-	"BEGIN:VEVENT\r\nUID:recurrence\r\nDTSTAMP:20240101T000000Z\r\n" +
+	"BEGIN:VEVENT\r\nUID:floating\r\nDTSTAMP:20240101T000000Z\r\n" +
 	"RECURRENCE-ID:20240115T090000\r\nDTSTART:20240115T110000\r\nEND:VEVENT\r\n" +
 	"BEGIN:VEVENT\r\nUID:explicit\r\nDTSTAMP:20240101T000000Z\r\n" +
 	"DTSTART;TZID=Example/Custom:20240115T090000\r\nDTEND:20240115T120000Z\r\n" +
@@ -143,10 +144,10 @@ func TestTimezoneFallbackCalendarScope(t *testing.T) {
 				})
 			}
 			// Created and attached events should inherit the calendar policy.
-			for _, event := range []*VEvent{cal.AddEvent("created"), NewEvent("attached")} {
-				if event != cal.Events()[len(cal.Events())-1] {
-					cal.AddVEvent(event)
-				}
+			created := cal.AddEvent("created")
+			attached := NewEvent("attached")
+			cal.AddVEvent(attached)
+			for _, event := range []*VEvent{created, attached} {
 				event.SetProperty(ComponentPropertyDtStart, "20240115T090000")
 				got, err := event.GetStartAt()
 				checkFallbackRegressionTime(t, "added event", got, err, time.Date(2024, 1, 15, 9, 0, 0, 0, fallback))
@@ -154,7 +155,7 @@ func TestTimezoneFallbackCalendarScope(t *testing.T) {
 		})
 	}
 	// Configuring calendars must not modify process-wide interpretation.
-	TestTimezoneFallbackHistoricalDefault(t)
+	t.Run("unchanged default", TestTimezoneFallbackHistoricalDefault)
 }
 
 func TestTimezoneFallbackUnknownExplicitTZID(t *testing.T) {
@@ -185,5 +186,43 @@ func TestTimezoneFallbackNilPerCallDoesNotPanic(t *testing.T) {
 		if _, err := getter.GetStartAt(loc); err == nil {
 			t.Error("typed nil fallback accepted without an error")
 		}
+	}
+}
+
+func TestTimezoneFallbackPreservesMapperForRecurrence(t *testing.T) {
+	// The mapper already applies to recurrence date lists on master.
+	// Keep it working through any shared-parser refactor (notably #136).
+	loc := time.FixedZone("Example/Custom", 3*3600)
+	cal, err := ParseCalendarWithOptions(strings.NewReader(fallbackRegressionCalendar), WithTimezoneMapper(func(id string) *time.Location {
+		if id == loc.String() {
+			return loc
+		}
+		return nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := cal.Events()
+	if len(events) != 4 {
+		t.Fatalf("got %d events, want 4", len(events))
+	}
+	for _, tt := range []struct {
+		label string
+		read  func() ([]time.Time, error)
+		day   int
+	}{
+		{"RDATE", events[2].GetRDates, 16},
+		{"EXDATE", events[2].GetExDates, 17},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			values, err := tt.read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(values) != 1 {
+				t.Fatalf("got %d values, want 1", len(values))
+			}
+			checkFallbackRegressionTime(t, tt.label, values[0], nil, time.Date(2024, 1, tt.day, 9, 0, 0, 0, loc))
+		})
 	}
 }
