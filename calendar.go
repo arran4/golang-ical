@@ -1447,6 +1447,7 @@ type Calendar struct {
 	propertyParser                  PropertyParser
 	timezoneMapper                  TimezoneMapper
 	fallbackLocation                *time.Location
+	parameterCodec                  ParameterValueCodec
 }
 
 // NewCalendar returns a basic Calendar using a default product identifier.
@@ -1494,7 +1495,11 @@ type WithLineLength int
 type WithNewLine string
 
 func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
-	serializeConfig, err := parseSerializeOps(ops)
+	var defaultCodec ParameterValueCodec
+	if cal != nil {
+		defaultCodec = cal.parameterCodec
+	}
+	serializeConfig, err := parseSerializeOpsWithDefaults(defaultCodec, ops)
 	if err != nil {
 		return err
 	}
@@ -1522,10 +1527,13 @@ func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
 // PropertyMaxLength is currently not used for folding. NewLine selects the
 // line termination sequence.
 type SerializationConfiguration struct {
-	MaxLength         int
-	NewLine           string
-	PropertyMaxLength int
-	timezoneMapper    TimezoneSerializationMapper
+	MaxLength           int
+	NewLine             string
+	PropertyMaxLength   int
+	timezoneMapper      TimezoneSerializationMapper
+	invalidCharHandler  InvalidCharHandler
+	normalizeLineBreaks bool
+	parameterCodec      ParameterValueCodec
 }
 
 // SerializationOption provides functional options for Serialize and SerializeTo.
@@ -1533,10 +1541,14 @@ type SerializationOption func(*SerializationConfiguration) error
 
 // parseSerializeOps interprets the optional arguments provided to Serialize or
 // SerializeTo. It accepts line length, newline, serialization options,
-// timezone mappers and explicit configuration. An explicit configuration
-// returns immediately; unsupported types return an error.
+// encoding/parameter options, timezone mappers, and explicit configuration.
 func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
+	return parseSerializeOpsWithDefaults(nil, ops)
+}
+
+func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, ops []any) (*SerializationConfiguration, error) {
 	serializeConfig := defaultSerializationOptions()
+	serializeConfig.parameterCodec = defaultCodec
 	for opi, op := range ops {
 		switch op := op.(type) {
 		case WithLineLength:
@@ -1549,6 +1561,18 @@ func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
 					return nil, err
 				}
 			}
+		case InvalidCharHandlerOption:
+			serializeConfig.invalidCharHandler = op.handler
+		case InvalidCharHandler:
+			serializeConfig.invalidCharHandler = op
+		case func(rune) (string, error):
+			serializeConfig.invalidCharHandler = InvalidCharHandler(op)
+		case NormalizeLineBreaksOption:
+			serializeConfig.normalizeLineBreaks = bool(op)
+		case ParameterCodecOption:
+			serializeConfig.parameterCodec = op.codec
+		case ParameterValueCodec:
+			serializeConfig.parameterCodec = op
 		case *SerializationConfiguration:
 			return op, nil
 		case TimezoneSerializationMapper:
@@ -2225,6 +2249,7 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		unknownCalendarPropertyHandler: AcceptKnownCalendarPropertyHandler,
 		propertyParser:                 parseProperty,
 	}
+	hasCustomParser := false
 	for i, opt := range options {
 		switch opt := opt.(type) {
 		case CalendarOption:
@@ -2256,9 +2281,14 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		case time.Location:
 			loc := opt
 			c.fallbackLocation = &loc
+		case ParameterCodecOption:
+			c.parameterCodec = opt.codec
+		case ParameterValueCodec:
+			c.parameterCodec = opt
 		case PropertyParser:
 			if opt != nil {
 				c.propertyParser = opt
+				hasCustomParser = true
 			}
 		case UnknownComponentPropertyHandler:
 			if opt != nil {
@@ -2271,6 +2301,7 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		case func(ContentLine) (*BaseProperty, error):
 			if opt != nil {
 				c.propertyParser = PropertyParser(opt)
+				hasCustomParser = true
 			}
 		case func(*ComponentBase, *BaseProperty) error:
 			if opt != nil {
@@ -2282,6 +2313,12 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			}
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	if !hasCustomParser && c.parameterCodec != nil {
+		codec := c.parameterCodec
+		c.propertyParser = func(raw ContentLine) (*BaseProperty, error) {
+			return parsePropertyWithCodec(raw, codec)
 		}
 	}
 	return c, nil

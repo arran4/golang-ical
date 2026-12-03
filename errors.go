@@ -167,4 +167,6 @@ var (
 	ErrRecurrenceEvaluationUnsupported = errors.New("recurrence evaluation is unsupported without a RecurrenceEvaluator")
 	// ErrInvalidEventInterval reports a malformed or non-positive VEVENT interval.
 	ErrInvalidEventInterval = errors.New("invalid event interval")
+	// ErrDisallowedControlChar reports a prohibited RFC 5545 control character.
+	ErrDisallowedControlChar = errors.New("disallowed control character")
 )
