@@ -432,14 +432,20 @@ const (
 
 var timeStampVariations = regexp.MustCompile("^([0-9]{8})?([TZ])?([0-9]{6})?(Z)?$")
 
+// SetCreatedTime writes the timestamp in UTC (RFC 5545 section 3.8.7.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetCreatedTime(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyCreated, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
 
+// SetDtStampTime writes the timestamp in UTC (RFC 5545 section 3.8.7.2).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetDtStampTime(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyDtstamp, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
 
+// SetModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetModifiedAt(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
@@ -573,17 +579,23 @@ func (cb *ComponentBase) SetTemporalProperty(prop ComponentProperty, val Tempora
 
 // SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
 // DTSTART using DTEND. It does not write DURATION. An error is returned when
-// neither boundary can be read. Use explicit properties for RFC 5545 DURATION.
+// neither boundary can be read. Use SetDurationStr for writing DURATION.
 func (cb *ComponentBase) SetDuration(d time.Duration) error {
+	return cb.SetDurationWithParameters(d)
+}
+
+// SetDurationWithParameters is the same as SetDuration but passes params to the
+// appropriate setter.
+func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...PropertyParameter) error {
 	startProp := cb.GetProperty(ComponentPropertyDtStart)
 	if startProp != nil {
 		t, err := cb.GetStartAt()
 		if err == nil {
 			v, _ := startProp.parameterValue(ParameterValue)
 			if equalASCIIToken(v, string(ValueDataTypeDate)) {
-				cb.SetAllDayEndAt(t.Add(d))
+				cb.SetAllDayEndAt(t.Add(d), params...)
 			} else {
-				cb.SetEndAt(t.Add(d))
+				cb.SetEndAt(t.Add(d), params...)
 			}
 			return nil
 		}
@@ -594,9 +606,9 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 		if err == nil {
 			v, _ := endProp.parameterValue(ParameterValue)
 			if equalASCIIToken(v, string(ValueDataTypeDate)) {
-				cb.SetAllDayStartAt(t.Add(-d))
+				cb.SetAllDayStartAt(t.Add(-d), params...)
 			} else {
-				cb.SetStartAt(t.Add(-d))
+				cb.SetStartAt(t.Add(-d), params...)
 			}
 			return nil
 		}
@@ -1021,6 +1033,15 @@ func (cb *ComponentBase) alarms() []*VAlarm {
 	return r
 }
 
+func (cb *ComponentBase) SetDurationStr(duration string) error {
+	_, err := ParseDuration(duration)
+	if err != nil {
+		return err
+	}
+	cb.SetProperty(ComponentPropertyDuration, duration)
+	return nil
+}
+
 type VEvent struct {
 	ComponentBase
 }
@@ -1051,6 +1072,8 @@ func (event *VEvent) SetEndAt(t time.Time, props ...PropertyParameter) {
 	event.SetProperty(ComponentPropertyDtEnd, t.UTC().Format(icalTimestampFormatUtc), props...)
 }
 
+// SetLastModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (event *VEvent) SetLastModifiedAt(t time.Time, props ...PropertyParameter) {
 	event.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), props...)
 }
@@ -1163,6 +1186,8 @@ func (cal *Calendar) Todos() []*VTodo {
 	return r
 }
 
+// SetCompletedAt writes the timestamp in UTC (RFC 5545 section 3.8.2.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (todo *VTodo) SetCompletedAt(t time.Time, params ...PropertyParameter) {
 	todo.SetProperty(ComponentPropertyCompleted, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
