@@ -1186,6 +1186,25 @@ type GeneralComponent struct {
 	Token string
 }
 
+// DefaultUnknownComponentHandler preserves unknown components as GeneralComponent
+// values so they round-trip through the parser.
+func DefaultUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	r, err := parseComponentWithHandler(cs, startLine, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &GeneralComponent{ComponentBase: r, Token: startLine.Value}, nil
+}
+
+// StrictUnknownComponentHandler rejects unknown component names unless they are
+// experimental X- components.
+func StrictUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	if !strings.HasPrefix(startLine.Value, "X-") {
+		return nil, fmt.Errorf("unknown component %q", startLine.Value)
+	}
+	return DefaultUnknownComponentHandler(cs, startLine, opts...)
+}
+
 func (general *GeneralComponent) Serialize(serialConfig *SerializationConfiguration) string {
 	s, _ := general.serialize(serialConfig)
 	return s
@@ -1219,6 +1238,13 @@ func GeneralParseComponentWithOptions(cs *CalendarStream, startLine *BasePropert
 }
 
 func generalParseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	cfg, err := parseComponentOptions(opts...)
+	if err != nil {
+		return nil, err
+	}
+	if startLine == nil {
+		return nil, ErrNilStartLine
+	}
 	var co Component
 	switch ComponentType(startLine.Value) {
 	case ComponentVCalendar:
@@ -1272,11 +1298,7 @@ func generalParseComponentWithHandler(cs *CalendarStream, startLine *BasePropert
 		}
 		co = &Daylight{ComponentBase: r}
 	default:
-		r, rerr := parseComponentWithHandler(cs, startLine, opts...)
-		if rerr != nil {
-			return nil, rerr
-		}
-		co = &GeneralComponent{ComponentBase: r, Token: startLine.Value}
+		return cfg.unknownComponentHandler(cs, startLine, cfg.childOptions...)
 	}
 	return co, nil
 }
@@ -1441,24 +1463,64 @@ func ParseComponentWithOptions(cs *CalendarStream, startLine *BaseProperty, opts
 }
 
 type componentParseConfig struct {
-	propertyParser PropertyParser
-	timezoneMapper TimezoneMapper
+	propertyParser                  PropertyParser
+	unknownComponentPropertyHandler UnknownComponentPropertyHandler
+	unknownComponentHandler         UnknownComponentHandler
+	timezoneMapper                  TimezoneMapper
+	childOptions                    []any
 }
 
 func parseComponentOptions(opts ...any) (componentParseConfig, error) {
-	cfg := componentParseConfig{propertyParser: parseProperty}
+	cfg := componentParseConfig{
+		propertyParser:                  parseProperty,
+		unknownComponentPropertyHandler: DefaultUnknownComponentPropertyHandler,
+		unknownComponentHandler:         DefaultUnknownComponentHandler,
+		childOptions:                    make([]any, 0, len(opts)),
+	}
 	for i, opt := range opts {
 		switch opt := opt.(type) {
 		case nil:
 			continue
 		case PropertyParser:
-			cfg.propertyParser = opt
+			if opt != nil {
+				cfg.propertyParser = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case func(ContentLine) (*BaseProperty, error):
-			cfg.propertyParser = PropertyParser(opt)
+			if opt != nil {
+				cfg.propertyParser = PropertyParser(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case UnknownComponentPropertyHandler:
+			if opt != nil {
+				cfg.unknownComponentPropertyHandler = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case func(*ComponentBase, *BaseProperty) error:
+			if opt != nil {
+				cfg.unknownComponentPropertyHandler = UnknownComponentPropertyHandler(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case UnknownComponentHandler:
+			if opt != nil {
+				cfg.unknownComponentHandler = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case func(*CalendarStream, *BaseProperty, ...any) (Component, error):
+			if opt != nil {
+				cfg.unknownComponentHandler = UnknownComponentHandler(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case TimezoneMapper:
-			cfg.timezoneMapper = opt
+			if opt != nil {
+				cfg.timezoneMapper = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case func(string) *time.Location:
-			cfg.timezoneMapper = TimezoneMapper(opt)
+			if opt != nil {
+				cfg.timezoneMapper = TimezoneMapper(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		default:
 			return cfg, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
@@ -1479,6 +1541,9 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 	cb := ComponentBase{timezoneMapper: cfg.timezoneMapper}
 	if err != nil {
 		return cb, err
+	}
+	if startLine == nil {
+		return cb, ErrNilStartLine
 	}
 	cs.depth++
 	defer func() { cs.depth-- }()
@@ -1520,7 +1585,7 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 				return cb, NewMalformedError(lineNo, -1, ErrUnbalancedEnd)
 			}
 		case "BEGIN":
-			co, err := generalParseComponentWithHandler(cs, line, opts...)
+			co, err := generalParseComponentWithHandler(cs, line, cfg.childOptions...)
 			if err != nil {
 				return cb, err
 			}
@@ -1543,10 +1608,16 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			string(ComponentPropertyComment), string(ComponentPropertyRelatedTo), string(ComponentPropertyMethod),
 			string(ComponentPropertyRecurrenceId), string(ComponentPropertyDuration), string(ComponentPropertyContact),
 			string(ComponentPropertyRequestStatus):
-			cb.Properties = append(cb.Properties, IANAProperty{*line})
+			if err := DefaultUnknownComponentPropertyHandler(&cb, line); err != nil {
+				return cb, err
+			}
 		default:
-			// Preserve unknown properties by default for compatibility.
-			cb.Properties = append(cb.Properties, IANAProperty{*line})
+			if err := cfg.unknownComponentPropertyHandler(&cb, line); err != nil {
+				if errors.Is(err, ErrPropertySkipped) {
+					continue
+				}
+				return cb, fmt.Errorf("parsing component property %d: %w", lineNo, err)
+			}
 		}
 	}
 	return cb, NewMalformedError(lastLine, -1, ErrOutOfLines)
