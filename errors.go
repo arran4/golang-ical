@@ -125,4 +125,9 @@ var (
 
 	// ErrPropertySkipped marks a parser decision to skip a malformed line and continue.
 	ErrPropertySkipped = errors.New("property skipped")
+
+	// ErrAmbiguousParameter reports conflicting or duplicate case-folded parameter names.
+	ErrAmbiguousParameter = errors.New("ambiguous parameter")
+	// ErrInvalidValueType reports a malformed or empty VALUE parameter declaration.
+	ErrInvalidValueType = errors.New("invalid VALUE parameter")
 )

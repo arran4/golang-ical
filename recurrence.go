@@ -50,10 +50,13 @@ const (
 	rruleKeyWkst       rruleKey = "WKST"
 )
 
-var validWeekdays = map[Weekday]bool{
-	WeekdaySunday: true, WeekdayMonday: true, WeekdayTuesday: true,
-	WeekdayWednesday: true, WeekdayThursday: true, WeekdayFriday: true,
-	WeekdaySaturday: true,
+func isValidWeekday(w Weekday) bool {
+	switch w {
+	case WeekdaySunday, WeekdayMonday, WeekdayTuesday,
+		WeekdayWednesday, WeekdayThursday, WeekdayFriday, WeekdaySaturday:
+		return true
+	}
+	return false
 }
 
 // WeekdayNum represents a weekday with an optional ordinal (e.g., -1SU = last Sunday, 2MO = second Monday).
@@ -105,12 +108,12 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 		if len(kv) != 2 {
 			return nil, fmt.Errorf("invalid RRULE part: %q", part)
 		}
-		key, value := upperRecurrenceToken(kv[0]), kv[1]
+		key, value := upperASCIIToken(kv[0]), kv[1]
 
 		var err error
 		switch rruleKey(key) {
 		case rruleKeyFreq:
-			rule.Freq = Frequency(upperRecurrenceToken(value))
+			rule.Freq = Frequency(upperASCIIToken(value))
 			if !isValidFrequency(rule.Freq) {
 				return nil, fmt.Errorf("invalid FREQ value: %q", value)
 			}
@@ -145,7 +148,7 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 				return nil, fmt.Errorf("invalid BYHOUR value: %w", err)
 			}
 		case rruleKeyByDay:
-			rule.ByDay, err = parseWeekdayNumList(upperRecurrenceToken(value))
+			rule.ByDay, err = parseWeekdayNumList(upperASCIIToken(value))
 			if err != nil {
 				return nil, fmt.Errorf("invalid BYDAY value: %w", err)
 			}
@@ -175,8 +178,8 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 				return nil, fmt.Errorf("invalid BYSETPOS value: %w", err)
 			}
 		case rruleKeyWkst:
-			rule.Wkst = Weekday(upperRecurrenceToken(value))
-			if !validWeekdays[rule.Wkst] {
+			rule.Wkst = Weekday(upperASCIIToken(value))
+			if !isValidWeekday(rule.Wkst) {
 				return nil, fmt.Errorf("invalid WKST value: %q", value)
 			}
 		default:
@@ -259,6 +262,7 @@ func isValidFrequency(f Frequency) bool {
 }
 
 func parseRecurrenceTime(s string) (time.Time, bool, error) {
+	s = upperASCIIToken(s)
 	// Try datetime with UTC (20060102T150405Z)
 	if t, err := time.Parse(icalTimestampFormatUtc, s); err == nil {
 		return t, false, nil
@@ -311,7 +315,7 @@ func parseWeekdayNum(s string) (WeekdayNum, error) {
 	}
 
 	day := Weekday(s[len(s)-2:])
-	if !validWeekdays[day] {
+	if !isValidWeekday(day) {
 		return WeekdayNum{}, fmt.Errorf("invalid weekday: %q", s)
 	}
 
@@ -343,14 +347,4 @@ func intListString(nums []int) string {
 		strs[i] = strconv.Itoa(n)
 	}
 	return strings.Join(strs, ",")
-}
-
-// Recurrence names and enum values use ASCII case-insensitive ABNF literals.
-func upperRecurrenceToken(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' {
-			return r - ('a' - 'A')
-		}
-		return r
-	}, s)
 }

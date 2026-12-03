@@ -141,7 +141,10 @@ func trimUT8StringUpTo(maxLength int, s string) string {
 }
 
 func (bp *BaseProperty) parameterValue(param Parameter) (string, error) {
-	v, ok := bp.ICalParameters[string(param)]
+	v, ok, err := lookupParameterValues(bp.ICalParameters, param, AmbiguityPreferCanonical, nil)
+	if err != nil {
+		return "", err
+	}
 	if !ok || len(v) == 0 {
 		return "", fmt.Errorf("parameter %q not found in property", param)
 	}
@@ -151,74 +154,26 @@ func (bp *BaseProperty) parameterValue(param Parameter) (string, error) {
 	return v[0], nil
 }
 
+func (bp *BaseProperty) parameterHasValue(param Parameter, want string) bool {
+	return parameterHasValue(bp.ICalParameters, param, want)
+}
+
+func parameterHasValue(params map[string][]string, param Parameter, want string) bool {
+	vals, ok, err := lookupParameterValues(params, param, AmbiguityPreferCanonical, nil)
+	if err != nil || !ok {
+		return false
+	}
+	for _, val := range vals {
+		if equalASCIIToken(val, want) {
+			return true
+		}
+	}
+	return false
+}
+
 func (bp *BaseProperty) GetValueType() ValueDataType {
-	values, found := bp.ICalParameters[string(ParameterValue)]
-	if !found {
-		for name, v := range bp.ICalParameters {
-			if strings.EqualFold(name, string(ParameterValue)) {
-				if found {
-					values = nil // Multiple aliases retain the existing default behavior.
-					break
-				}
-				values, found = v, true
-			}
-		}
-	}
-	if len(values) == 1 {
-		kind := ValueDataType(strings.ToUpper(values[0]))
-		switch kind {
-		case ValueDataTypeBinary, ValueDataTypeBoolean, ValueDataTypeCalAddress,
-			ValueDataTypeDate, ValueDataTypeDateTime, ValueDataTypeDuration,
-			ValueDataTypeFloat, ValueDataTypeInteger, ValueDataTypePeriod,
-			ValueDataTypeRecur, ValueDataTypeText, ValueDataTypeTime,
-			ValueDataTypeUri, ValueDataTypeUtcOffset:
-			// ToUpper maps one rune to one rune; equal length with an ASCII
-			// type name excludes non-ASCII spellings such as "urı".
-			if len(kind) == len(values[0]) {
-				return kind
-			}
-		}
-		return ValueDataType(values[0])
-	}
-
-	// defaults from spec if unspecified
-	switch Property(bp.IANAToken) {
-	default:
-		fallthrough
-	case PropertyCalscale, PropertyMethod, PropertyProductId, PropertyVersion, PropertyCategories, PropertyClass,
-		PropertyComment, PropertyDescription, PropertyLocation, PropertyResources, PropertyStatus, PropertySummary,
-		PropertyTransp, PropertyTzid, PropertyTzname, PropertyContact, PropertyRelatedTo, PropertyUid, PropertyAction,
-		PropertyRequestStatus:
-		return ValueDataTypeText
-
-	case PropertyAttach, PropertyTzurl, PropertyUrl, PropertySource:
-		return ValueDataTypeUri
-
-	case PropertyGeo:
-		return ValueDataTypeFloat
-
-	case PropertyPercentComplete, PropertyPriority, PropertyRepeat, PropertySequence:
-		return ValueDataTypeInteger
-
-	case PropertyCompleted, PropertyDtend, PropertyDue, PropertyDtstart, PropertyRecurrenceId, PropertyExdate,
-		PropertyRdate, PropertyCreated, PropertyDtstamp, PropertyLastModified:
-		return ValueDataTypeDateTime
-
-	case PropertyDuration, PropertyTrigger:
-		return ValueDataTypeDuration
-
-	case PropertyFreebusy:
-		return ValueDataTypePeriod
-
-	case PropertyTzoffsetfrom, PropertyTzoffsetto:
-		return ValueDataTypeUtcOffset
-
-	case PropertyAttendee, PropertyOrganizer:
-		return ValueDataTypeCalAddress
-
-	case PropertyRrule:
-		return ValueDataTypeRecur
-	}
+	dt, _ := resolveValueType(bp.ICalParameters, bp.IANAToken, AmbiguityPreferCanonical, nil)
+	return dt
 }
 
 func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConfiguration) error {
@@ -251,7 +206,7 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 	}
 	b.WriteByte(':')
 	propertyValue := bp.Value
-	if bp.IANAToken == string(PropertyTzid) {
+	if PropertyTzid.Matches(bp.IANAToken) {
 		propertyValue = serializeTZIDValue(serialConfig, string(ParameterTzid), propertyValue)
 	}
 	if bp.GetValueType() == ValueDataTypeText && !bp.isTextList() {
@@ -291,7 +246,7 @@ func serializeTZIDValue(serialConfig *SerializationConfiguration, key, value str
 	if serialConfig == nil || serialConfig.timezoneMapper == nil {
 		return value
 	}
-	if Parameter(key) != ParameterTzid {
+	if !ParameterTzid.Matches(key) {
 		return value
 	}
 	loc, err := time.LoadLocation(value)
@@ -601,7 +556,7 @@ func parsePropertyValue(r *BaseProperty, contentLine string, p int) *BasePropert
 // with escaped commas inside the values, so it is kept in its escaped form.
 func (bp *BaseProperty) isTextList() bool {
 	// Property names are case-insensitive (RFC 5545 section 3.1).
-	switch Property(strings.ToUpper(bp.IANAToken)) {
+	switch Property(upperASCIIToken(bp.IANAToken)) {
 	case PropertyCategories, PropertyResources:
 		return true
 	}

@@ -115,53 +115,151 @@ func NewComponent(uniqueId string) ComponentBase {
 	}
 }
 
-// GetProperty returns the first exact token match, or nil. Use GetProperties
+// GetProperty returns the first exact token match, or the first ASCII
+// case-insensitive match if no exact match exists, or nil. Use GetProperties
 // for repeated properties. ComponentProperty cardinality helpers are incomplete.
 func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAProperty {
+	return cb.GetPropertyWithOptions(componentProperty)
+}
+
+// GetPropertyWithOptions returns the first matching property using an optional
+// IdentifierMatcher (defaulting to exact match first, then ASCII case-insensitive).
+func (cb *ComponentBase) GetPropertyWithOptions(componentProperty ComponentProperty, opts ...any) *IANAProperty {
+	var matcher IdentifierMatcher
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			matcher = v
+		case func(string, string) bool:
+			matcher = IdentifierMatcher(v)
+		}
+	}
+	target := string(componentProperty)
+	if matcher != nil {
+		for i := range cb.Properties {
+			if matcher(cb.Properties[i].IANAToken, target) {
+				return &cb.Properties[i]
+			}
+		}
+		return nil
+	}
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
+		if cb.Properties[i].IANAToken == target {
+			return &cb.Properties[i]
+		}
+	}
+	for i := range cb.Properties {
+		if componentProperty.Matches(cb.Properties[i].IANAToken) {
 			return &cb.Properties[i]
 		}
 	}
 	return nil
 }
 
-// GetProperties returns all exact token matches in storage order.
+// GetProperties returns all ASCII case-insensitive token matches in storage order.
 // ComponentProperty.Singular and Multiple describe a subset of RFC rules.
 func (cb *ComponentBase) GetProperties(componentProperty ComponentProperty) []*IANAProperty {
+	return cb.GetPropertiesWithOptions(componentProperty)
+}
+
+// GetPropertiesWithOptions returns all matching properties using an optional
+// IdentifierMatcher (defaulting to ASCIIIdentifierMatch).
+func (cb *ComponentBase) GetPropertiesWithOptions(componentProperty ComponentProperty, opts ...any) []*IANAProperty {
+	matcher := ASCIIIdentifierMatch
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				matcher = v
+			}
+		case func(string, string) bool:
+			if v != nil {
+				matcher = IdentifierMatcher(v)
+			}
+		}
+	}
+	target := string(componentProperty)
 	var result []*IANAProperty
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
+		if matcher(cb.Properties[i].IANAToken, target) {
 			result = append(result, &cb.Properties[i])
 		}
 	}
 	return result
 }
 
-// HasProperty returns true if a component property is in the component.
+// HasProperty returns true if a matching component property is in the component.
 func (cb *ComponentBase) HasProperty(componentProperty ComponentProperty) bool {
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
-			return true
-		}
-	}
-	return false
+	return cb.GetProperty(componentProperty) != nil
 }
 
-// SetProperty replaces the first match for the particular property you're setting, otherwise adds it. Please consider using:
-// ComponentProperty.Singular/ComponentProperty.Multiple to determine if AddProperty, SetProperty or ReplaceProperty is
-// more appropriate.
+// SetProperty replaces the first exact match (or first ASCII case-insensitive
+// match, preserving its existing IANAToken spelling) for the property, otherwise
+// adds it. Existing parameters on the matched property are replaced.
 func (cb *ComponentBase) SetProperty(property ComponentProperty, value string, params ...PropertyParameter) {
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(property) {
-			cb.Properties[i].Value = value
-			cb.Properties[i].ICalParameters = map[string][]string{}
-			for _, p := range params {
-				k, v := p.KeyValue()
-				cb.Properties[i].ICalParameters[k] = v
-			}
-			return
+	cb.setPropertyWithOptions(property, value, nil, false, false, params)
+}
+
+// SetPropertyWithOptions updates or adds a component property with optional
+// IdentifierMatcher, PropertyParameter, PreserveParametersOption, and
+// MergeParametersOption arguments.
+func (cb *ComponentBase) SetPropertyWithOptions(property ComponentProperty, value string, opts ...any) error {
+	var matcher IdentifierMatcher
+	var preserve bool
+	var merge bool
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher:
+			matcher = v
+		case func(string, string) bool:
+			matcher = IdentifierMatcher(v)
+		case PreserveParametersOption:
+			preserve = bool(v)
+		case MergeParametersOption:
+			merge = bool(v)
+		default:
+			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
+	}
+	cb.setPropertyWithOptions(property, value, matcher, preserve, merge, params)
+	return nil
+}
+
+func (cb *ComponentBase) setPropertyWithOptions(property ComponentProperty, value string, matcher IdentifierMatcher, preserve bool, merge bool, params []PropertyParameter) {
+	target := string(property)
+	idx := -1
+	if matcher != nil {
+		for i := range cb.Properties {
+			if matcher(cb.Properties[i].IANAToken, target) {
+				idx = i
+				break
+			}
+		}
+	} else {
+		for i := range cb.Properties {
+			if cb.Properties[i].IANAToken == target {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i := range cb.Properties {
+				if property.Matches(cb.Properties[i].IANAToken) {
+					idx = i
+					break
+				}
+			}
+		}
+	}
+	if idx >= 0 {
+		cb.Properties[idx].Value = value
+		cb.Properties[idx].ICalParameters = applyPropertyParameters(cb.Properties[idx].ICalParameters, params, preserve, merge)
+		return
 	}
 	cb.AddProperty(property, value, params...)
 }
@@ -186,26 +284,59 @@ func (cb *ComponentBase) AddProperty(property ComponentProperty, value string, p
 		},
 	}
 	for _, p := range params {
+		if p == nil {
+			continue
+		}
 		k, v := p.KeyValue()
 		r.ICalParameters[k] = v
 	}
 	cb.Properties = append(cb.Properties, r)
 }
 
-// RemoveProperty removes from the component all properties that is of a particular property type, returning an slice of
-// removed entities
+// RemoveProperty removes from the component all properties matching removeProp
+// (ASCII case-insensitively), returning a slice of removed entities.
 func (cb *ComponentBase) RemoveProperty(removeProp ComponentProperty) []IANAProperty {
+	return cb.RemovePropertyByFunc(removeProp, func(IANAProperty) bool {
+		return true
+	})
+}
+
+// RemovePropertyWithOptions removes matching properties using optional
+// IdentifierMatcher (defaulting to ASCIIIdentifierMatch) and filter predicates.
+func (cb *ComponentBase) RemovePropertyWithOptions(removeProp ComponentProperty, opts ...any) ([]IANAProperty, error) {
+	matcher := ASCIIIdentifierMatch
+	var predicate func(IANAProperty) bool
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case IdentifierMatcher:
+			if v != nil {
+				matcher = v
+			}
+		case func(string, string) bool:
+			if v != nil {
+				matcher = IdentifierMatcher(v)
+			}
+		case func(IANAProperty) bool:
+			predicate = v
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	target := string(removeProp)
 	var keptProperties []IANAProperty
 	var removedProperties []IANAProperty
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken != string(removeProp) {
+		matches := matcher(cb.Properties[i].IANAToken, target)
+		if !matches || (predicate != nil && !predicate(cb.Properties[i])) {
 			keptProperties = append(keptProperties, cb.Properties[i])
 		} else {
 			removedProperties = append(removedProperties, cb.Properties[i])
 		}
 	}
 	cb.Properties = keptProperties
-	return removedProperties
+	return removedProperties, nil
 }
 
 // RemovePropertyByValue removes properties matching the given type and value.
@@ -216,13 +347,13 @@ func (cb *ComponentBase) RemovePropertyByValue(removeProp ComponentProperty, val
 	})
 }
 
-// RemovePropertyByFunc removes from the component all properties that has a particular property type and the function
-// remove returns true for
+// RemovePropertyByFunc removes from the component all properties that match
+// removeProp (ASCII case-insensitively) and for which remove returns true.
 func (cb *ComponentBase) RemovePropertyByFunc(removeProp ComponentProperty, remove func(p IANAProperty) bool) []IANAProperty {
 	var keptProperties []IANAProperty
 	var removedProperties []IANAProperty
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken != string(removeProp) || !remove(cb.Properties[i]) {
+		if !removeProp.Matches(cb.Properties[i].IANAToken) || !remove(cb.Properties[i]) {
 			keptProperties = append(keptProperties, cb.Properties[i])
 		} else {
 			removedProperties = append(removedProperties, cb.Properties[i])
@@ -296,7 +427,7 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 		t, err := cb.GetStartAt()
 		if err == nil {
 			v, _ := startProp.parameterValue(ParameterValue)
-			if v == string(ValueDataTypeDate) {
+			if equalASCIIToken(v, string(ValueDataTypeDate)) {
 				cb.SetAllDayEndAt(t.Add(d))
 			} else {
 				cb.SetEndAt(t.Add(d))
@@ -309,7 +440,7 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 		t, err := cb.GetEndAt()
 		if err == nil {
 			v, _ := endProp.parameterValue(ParameterValue)
-			if v == string(ValueDataTypeDate) {
+			if equalASCIIToken(v, string(ValueDataTypeDate)) {
 				cb.SetAllDayStartAt(t.Add(-d))
 			} else {
 				cb.SetStartAt(t.Add(-d))
@@ -348,7 +479,10 @@ func parseTimeValue(timeVal string, params map[string][]string, expectAllDay boo
 	grp1len := len(matched[1])
 	grp3len := len(matched[3])
 
-	tzId, tzIdOk := params["TZID"]
+	tzId, tzIdOk, tzLookupErr := lookupParameterValues(params, ParameterTzid, AmbiguityPreferCanonical, nil)
+	if tzLookupErr != nil {
+		return time.Time{}, ErrExpectedOneTZID
+	}
 	var propLoc *time.Location
 	if tzIdOk {
 		if len(tzId) != 1 {
@@ -468,15 +602,7 @@ func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty) ([]time.Time, 
 	for _, p := range props {
 		values := strings.Split(p.Value, ",")
 		// Check if VALUE=DATE is explicitly set in parameters
-		isDateOnly := false
-		if vals, ok := p.ICalParameters["VALUE"]; ok {
-			for _, val := range vals {
-				if val == "DATE" {
-					isDateOnly = true
-					break
-				}
-			}
-		}
+		isDateOnly := p.parameterHasValue(ParameterValue, string(ValueDataTypeDate))
 		for _, v := range values {
 			v = strings.TrimSpace(v)
 			if v == "" {
@@ -661,17 +787,17 @@ func (p *Attendee) getPropertyFirst(parameter Parameter) string {
 }
 
 func (p *Attendee) getProperty(parameter Parameter) []string {
-	if vs, ok := p.ICalParameters[string(parameter)]; ok {
-		return vs
+	vs, ok, err := lookupParameterValues(p.ICalParameters, parameter, AmbiguityPreferCanonical, nil)
+	if err != nil || !ok {
+		return nil
 	}
-	return nil
+	return vs
 }
 
 func (cb *ComponentBase) Attendees() []*Attendee {
 	var r []*Attendee
 	for i := range cb.Properties {
-		switch cb.Properties[i].IANAToken {
-		case string(ComponentPropertyAttendee):
+		if ComponentPropertyAttendee.Matches(cb.Properties[i].IANAToken) {
 			a := &Attendee{
 				cb.Properties[i],
 			}

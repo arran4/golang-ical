@@ -1044,7 +1044,7 @@ type Parameter string
 // Currently only ALTREP is selected by this helper; RFC 5545 section 3.2
 // also requires quoting for several other parameters.
 func (p Parameter) IsQuoted() bool {
-	switch p {
+	switch Parameter(upperASCIIToken(string(p))) {
 	case ParameterAltrep:
 		return true
 	}
@@ -1708,14 +1708,81 @@ func (cal *Calendar) addComponent(c Component) {
 	cal.Components = append(cal.Components, c)
 }
 
-// GetProperty returns the first matching calendar property, or nil if absent.
+// GetProperty returns the first exact matching calendar property, or the first
+// ASCII case-insensitive match if no exact match exists, or nil if absent.
 func (cal *Calendar) GetProperty(property Property) *CalendarProperty {
+	return cal.GetPropertyWithOptions(property)
+}
+
+// GetPropertyWithOptions returns the first matching calendar property using an
+// optional IdentifierMatcher (defaulting to exact match first, then ASCII).
+func (cal *Calendar) GetPropertyWithOptions(property Property, opts ...any) *CalendarProperty {
+	var matcher IdentifierMatcher
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			matcher = v
+		case func(string, string) bool:
+			matcher = IdentifierMatcher(v)
+		}
+	}
+	target := string(property)
+	if matcher != nil {
+		for i := range cal.CalendarProperties {
+			if matcher(cal.CalendarProperties[i].IANAToken, target) {
+				return &cal.CalendarProperties[i]
+			}
+		}
+		return nil
+	}
 	for i := range cal.CalendarProperties {
-		if cal.CalendarProperties[i].IANAToken == string(property) {
+		if cal.CalendarProperties[i].IANAToken == target {
+			return &cal.CalendarProperties[i]
+		}
+	}
+	for i := range cal.CalendarProperties {
+		if property.Matches(cal.CalendarProperties[i].IANAToken) {
 			return &cal.CalendarProperties[i]
 		}
 	}
 	return nil
+}
+
+// GetProperties returns all calendar properties matching property using ASCII
+// case-insensitive comparison.
+func (cal *Calendar) GetProperties(property Property) []*CalendarProperty {
+	return cal.GetPropertiesWithOptions(property)
+}
+
+// GetPropertiesWithOptions returns all matching calendar properties using an
+// optional IdentifierMatcher (defaulting to ASCIIIdentifierMatch).
+func (cal *Calendar) GetPropertiesWithOptions(property Property, opts ...any) []*CalendarProperty {
+	matcher := ASCIIIdentifierMatch
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				matcher = v
+			}
+		case func(string, string) bool:
+			if v != nil {
+				matcher = IdentifierMatcher(v)
+			}
+		}
+	}
+	target := string(property)
+	var result []*CalendarProperty
+	for i := range cal.CalendarProperties {
+		if matcher(cal.CalendarProperties[i].IANAToken, target) {
+			result = append(result, &cal.CalendarProperties[i])
+		}
+	}
+	return result
+}
+
+// HasProperty reports whether a matching calendar property is present.
+func (cal *Calendar) HasProperty(property Property) bool {
+	return cal.GetProperty(property) != nil
 }
 
 // GetColor returns the calendar COLOR property, or nil if absent.
@@ -1732,34 +1799,122 @@ func (cal *Calendar) GetColorAsString() string {
 	return p.Value
 }
 
-// SetProperty replaces the first matching calendar property and its parameters,
-// or adds it if absent. Other occurrences are left unchanged.
+// SetProperty replaces the first exact matching calendar property (or first
+// ASCII case-insensitive match, preserving its existing IANAToken spelling) and
+// its parameters, or adds it if absent. Other occurrences are left unchanged.
 func (cal *Calendar) SetProperty(property Property, value string, params ...PropertyParameter) {
 	cal.setProperty(property, value, params...)
 }
 
-func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
-	for i := range cal.CalendarProperties {
-		if cal.CalendarProperties[i].IANAToken == string(property) {
-			cal.CalendarProperties[i].Value = value
-			cal.CalendarProperties[i].ICalParameters = map[string][]string{}
-			for _, p := range params {
-				k, v := p.KeyValue()
-				cal.CalendarProperties[i].ICalParameters[k] = v
-			}
-			return
+// SetPropertyWithOptions updates or adds a calendar property with optional
+// IdentifierMatcher, PropertyParameter, PreserveParametersOption, and
+// MergeParametersOption arguments.
+func (cal *Calendar) SetPropertyWithOptions(property Property, value string, opts ...any) error {
+	var matcher IdentifierMatcher
+	var preserve bool
+	var merge bool
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher:
+			matcher = v
+		case func(string, string) bool:
+			matcher = IdentifierMatcher(v)
+		case PreserveParametersOption:
+			preserve = bool(v)
+		case MergeParametersOption:
+			merge = bool(v)
+		default:
+			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
+	}
+	cal.setPropertyWithOptions(property, value, matcher, preserve, merge, params)
+	return nil
+}
+
+// RemovePropertyWithOptions removes matching calendar properties using optional
+// IdentifierMatcher (defaulting to ASCIIIdentifierMatch) and filter predicates.
+func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) ([]CalendarProperty, error) {
+	matcher := ASCIIIdentifierMatch
+	var predicate func(CalendarProperty) bool
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case IdentifierMatcher:
+			if v != nil {
+				matcher = v
+			}
+		case func(string, string) bool:
+			if v != nil {
+				matcher = IdentifierMatcher(v)
+			}
+		case func(CalendarProperty) bool:
+			predicate = v
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	target := string(property)
+	var kept []CalendarProperty
+	var removed []CalendarProperty
+	for i := range cal.CalendarProperties {
+		matches := matcher(cal.CalendarProperties[i].IANAToken, target)
+		if !matches || (predicate != nil && !predicate(cal.CalendarProperties[i])) {
+			kept = append(kept, cal.CalendarProperties[i])
+		} else {
+			removed = append(removed, cal.CalendarProperties[i])
+		}
+	}
+	cal.CalendarProperties = kept
+	return removed, nil
+}
+
+func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
+	cal.setPropertyWithOptions(property, value, nil, false, false, params)
+}
+
+func (cal *Calendar) setPropertyWithOptions(property Property, value string, matcher IdentifierMatcher, preserve bool, merge bool, params []PropertyParameter) {
+	target := string(property)
+	idx := -1
+	if matcher != nil {
+		for i := range cal.CalendarProperties {
+			if matcher(cal.CalendarProperties[i].IANAToken, target) {
+				idx = i
+				break
+			}
+		}
+	} else {
+		for i := range cal.CalendarProperties {
+			if cal.CalendarProperties[i].IANAToken == target {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i := range cal.CalendarProperties {
+				if property.Matches(cal.CalendarProperties[i].IANAToken) {
+					idx = i
+					break
+				}
+			}
+		}
+	}
+	if idx >= 0 {
+		cal.CalendarProperties[idx].Value = value
+		cal.CalendarProperties[idx].ICalParameters = applyPropertyParameters(cal.CalendarProperties[idx].ICalParameters, params, preserve, merge)
+		return
 	}
 	r := CalendarProperty{
 		BaseProperty{
-			IANAToken:      string(property),
+			IANAToken:      target,
 			Value:          value,
-			ICalParameters: map[string][]string{},
+			ICalParameters: applyPropertyParameters(nil, params, false, false),
 		},
-	}
-	for _, p := range params {
-		k, v := p.KeyValue()
-		r.ICalParameters[k] = v
 	}
 	cal.CalendarProperties = append(cal.CalendarProperties, r)
 }
