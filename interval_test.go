@@ -171,7 +171,7 @@ func TestIsDuringRecurrenceLevels2And3(t *testing.T) {
 		// Base occurrence + RDATE PERIOD at exact same start overrides inherited duration cleanly.
 		e := NewEvent("dedup-period")
 		e.SetStartAt(start)
-		e.SetDuration(1 * time.Hour)
+		require.NoError(t, e.SetDuration(1*time.Hour))
 		e.AddRdate("20250501T090000Z/PT3H", WithValue("PERIOD"))
 
 		ok, err := e.IsDuring(start.Add(2 * time.Hour))
@@ -181,7 +181,7 @@ func TestIsDuringRecurrenceLevels2And3(t *testing.T) {
 		// Contradictory explicit PERIODs at the same start error by default, and resolve with OccurrenceConflictResolver.
 		eConflict := NewEvent("conflict-periods")
 		eConflict.SetStartAt(start)
-		eConflict.SetDuration(1 * time.Hour)
+		require.NoError(t, eConflict.SetDuration(1*time.Hour))
 		eConflict.AddRdate("20250502T090000Z/PT1H,20250502T090000Z/PT2H", WithValue("PERIOD"))
 
 		_, err = eConflict.IsDuring(time.Date(2025, 5, 2, 10, 30, 0, 0, time.UTC))
@@ -200,7 +200,7 @@ func TestIsDuringRecurrenceLevels2And3(t *testing.T) {
 		// EXDATE excludes matching occurrence start without suppressing an unrelated overlapping occurrence.
 		eOverlap := NewEvent("exdate-overlap")
 		eOverlap.SetStartAt(start) // 09:00..11:00
-		eOverlap.SetDuration(2 * time.Hour)
+		require.NoError(t, eOverlap.SetDuration(2*time.Hour))
 		eOverlap.AddRdate("20250501T100000Z") // 10:00..12:00 (different start!)
 		eOverlap.AddExdate("20250501T090000Z")
 
