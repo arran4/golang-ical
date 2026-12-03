@@ -560,7 +560,7 @@ func ComponentPropertyExtended(s string) ComponentProperty {
 // Property enumerates iCalendar property names, including RFC 5545 sections
 // 3.7 and 3.8 and extensions. ComponentBase methods take ComponentProperty;
 // convert a Property explicitly when no matching ComponentProperty exists.
-// Calendar-level setters or CalendarProperties are used on Calendar.
+// Calendar-level setters, GetProperty, SetProperty or CalendarProperties are used on Calendar.
 type Property string
 
 const (
@@ -617,6 +617,8 @@ const (
 	PropertyVersion Property = "VERSION" // TEXT
 	// PropertyXPublishedTTL is a common extension used to signal how long
 	// the calendar data may be cached.
+	// Retained for compatibility with earlier releases; prefer extension packages
+	// for new vendor-specific code.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -674,6 +676,8 @@ const (
 	//
 	PropertyDescription Property = "DESCRIPTION" // TEXT
 	// PropertyXWRCalDesc is an Apple extension describing the calendar.
+	// Retained for compatibility with earlier releases; prefer extension packages
+	// for new vendor-specific code.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -989,6 +993,8 @@ const (
 	//
 	PropertyName Property = "NAME"
 	// PropertyXWRCalName stores the display name for Apple clients.
+	// Retained for compatibility with earlier releases; prefer extension packages
+	// for new vendor-specific code.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -996,6 +1002,8 @@ const (
 	//
 	PropertyXWRCalName Property = "X-WR-CALNAME"
 	// PropertyXWRTimezone defines the default timezone for the calendar.
+	// Retained for compatibility with earlier releases; prefer extension packages
+	// for new vendor-specific code.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -1010,6 +1018,8 @@ const (
 	//
 	PropertySequence Property = "SEQUENCE"
 	// PropertyXWRCalID is an Apple extension storing a stable calendar ID.
+	// Retained for compatibility with earlier releases; prefer extension packages
+	// for new vendor-specific code.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -1593,6 +1603,9 @@ func (cal *Calendar) SetMethod(method Method, params ...PropertyParameter) {
 	cal.setProperty(PropertyMethod, string(method), params...)
 }
 
+// SetXPublishedTTL sets X-PUBLISHED-TTL.
+// This vendor extension is retained for compatibility with earlier releases.
+// It should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetXPublishedTTL(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyXPublishedTTL, s, params...)
 }
@@ -1605,6 +1618,8 @@ func (cal *Calendar) SetProductId(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyProductId, s, params...)
 }
 
+// SetName sets NAME and, for compatibility with earlier releases, X-WR-CALNAME.
+// The vendor extension should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetName(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyName, s, params...)
 	cal.setProperty(PropertyXWRCalName, s, params...)
@@ -1614,18 +1629,30 @@ func (cal *Calendar) SetColor(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyColor, s, params...)
 }
 
+// SetXWRCalName sets X-WR-CALNAME.
+// This vendor extension is retained for compatibility with earlier releases.
+// It should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetXWRCalName(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyXWRCalName, s, params...)
 }
 
+// SetXWRCalDesc sets X-WR-CALDESC.
+// This vendor extension is retained for compatibility with earlier releases.
+// It should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetXWRCalDesc(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyXWRCalDesc, s, params...)
 }
 
+// SetXWRTimezone sets X-WR-TIMEZONE.
+// This vendor extension is retained for compatibility with earlier releases.
+// It should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetXWRTimezone(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyXWRTimezone, s, params...)
 }
 
+// SetXWRCalID sets X-WR-RELCALID.
+// This vendor extension is retained for compatibility with earlier releases.
+// It should not be in the core package; prefer an optional extension package for new code.
 func (cal *Calendar) SetXWRCalID(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyXWRCalID, s, params...)
 }
@@ -1687,6 +1714,36 @@ func (cal *Calendar) addComponent(c Component) {
 		}
 	}
 	cal.Components = append(cal.Components, c)
+}
+
+// GetProperty returns the first matching calendar property, or nil if absent.
+func (cal *Calendar) GetProperty(property Property) *CalendarProperty {
+	for i := range cal.CalendarProperties {
+		if cal.CalendarProperties[i].IANAToken == string(property) {
+			return &cal.CalendarProperties[i]
+		}
+	}
+	return nil
+}
+
+// GetColor returns the calendar COLOR property, or nil if absent.
+func (cal *Calendar) GetColor() *CalendarProperty {
+	return cal.GetProperty(PropertyColor)
+}
+
+// GetColorAsString returns the calendar COLOR value, or an empty string if absent.
+func (cal *Calendar) GetColorAsString() string {
+	p := cal.GetColor()
+	if p == nil {
+		return ""
+	}
+	return p.Value
+}
+
+// SetProperty replaces the first matching calendar property and its parameters,
+// or adds it if absent. Other occurrences are left unchanged.
+func (cal *Calendar) SetProperty(property Property, value string, params ...PropertyParameter) {
+	cal.setProperty(property, value, params...)
 }
 
 func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
