@@ -397,19 +397,22 @@ func timestampFormatForTime(t time.Time, props []PropertyParameter) (string, []P
  */
 var timeStampVariations = regexp.MustCompile("^([0-9]{8})?([TZ])?([0-9]{6})?(Z)?$")
 
+// SetCreatedTime writes the timestamp in UTC (RFC 5545 section 3.8.7.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetCreatedTime(t time.Time, params ...PropertyParameter) {
-	layout, params := timestampFormatForTime(t, params)
-	cb.SetProperty(ComponentPropertyCreated, t.Format(layout), params...)
+	cb.SetProperty(ComponentPropertyCreated, t.UTC().Format(icalTimestampFormatUTC), params...)
 }
 
+// SetDtStampTime writes the timestamp in UTC (RFC 5545 section 3.8.7.2).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetDtStampTime(t time.Time, params ...PropertyParameter) {
-	layout, params := timestampFormatForTime(t, params)
-	cb.SetProperty(ComponentPropertyDtstamp, t.Format(layout), params...)
+	cb.SetProperty(ComponentPropertyDtstamp, t.UTC().Format(icalTimestampFormatUTC), params...)
 }
 
+// SetModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetModifiedAt(t time.Time, params ...PropertyParameter) {
-	layout, params := timestampFormatForTime(t, params)
-	cb.SetProperty(ComponentPropertyLastModified, t.Format(layout), params...)
+	cb.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUTC), params...)
 }
 
 func (cb *ComponentBase) SetSequence(seq int, params ...PropertyParameter) {
@@ -989,9 +992,10 @@ func (event *VEvent) SetEndAt(t time.Time, props ...PropertyParameter) {
 	event.SetProperty(ComponentPropertyDtEnd, t.Format(layout), props...)
 }
 
+// SetLastModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (event *VEvent) SetLastModifiedAt(t time.Time, props ...PropertyParameter) {
-	layout, props := timestampFormatForTime(t, props)
-	event.SetProperty(ComponentPropertyLastModified, t.Format(layout), props...)
+	event.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUTC), props...)
 }
 
 // SetGeo sets the geo property
@@ -1084,9 +1088,10 @@ func (cal *Calendar) Todos() []*VTodo {
 	return r
 }
 
+// SetCompletedAt writes the timestamp in UTC (RFC 5545 section 3.8.2.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (todo *VTodo) SetCompletedAt(t time.Time, params ...PropertyParameter) {
-	layout, params := timestampFormatForTime(t, params)
-	todo.SetProperty(ComponentPropertyCompleted, t.Format(layout), params...)
+	todo.SetProperty(ComponentPropertyCompleted, t.UTC().Format(icalTimestampFormatUTC), params...)
 }
 
 func (todo *VTodo) SetAllDayCompletedAt(t time.Time, params ...PropertyParameter) {
