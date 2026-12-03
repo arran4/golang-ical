@@ -2244,10 +2244,8 @@ func WithPropertyParser(f PropertyParser) ParseOption {
 // overrides. VERSION and PRODID are not populated unless supplied as options.
 func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 	c := &Calendar{
-		Components:                     []Component{},
-		CalendarProperties:             []CalendarProperty{},
-		unknownCalendarPropertyHandler: AcceptKnownCalendarPropertyHandler,
-		propertyParser:                 parseProperty,
+		Components:         []Component{},
+		CalendarProperties: []CalendarProperty{},
 	}
 	hasCustomParser := false
 	for i, opt := range options {
@@ -2337,12 +2335,32 @@ func ParseCalendar(r io.Reader) (*Calendar, error) {
 	return ParseCalendarWithOptions(r)
 }
 
+func (c *Calendar) getPropertyParser() PropertyParser {
+	if c != nil && c.propertyParser != nil {
+		return c.propertyParser
+	}
+	return parseProperty
+}
+
+func (c *Calendar) getUnknownCalendarPropertyHandler() func(cal *Calendar, state string, cl *BaseProperty) error {
+	if c != nil && c.unknownCalendarPropertyHandler != nil {
+		return c.unknownCalendarPropertyHandler
+	}
+	return AcceptKnownCalendarPropertyHandler
+}
+
+// ParseCalendarWithOptions parses a VCALENDAR object from r with optional
+// ParseOption, TimezoneMapper, FallbackLocationOption, PropertyParser,
+// UnknownComponentPropertyHandler, UnknownComponentHandler, or
+// ParameterValueCodec arguments.
 func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 	state := "begin"
 	c, err := NewCalendarWithOptions(options...)
 	if err != nil {
 		return nil, err
 	}
+	propParser := c.getPropertyParser()
+	unknownCalHandler := c.getUnknownCalendarPropertyHandler()
 	cs := NewCalendarStream(r)
 	cont := true
 	for cont {
@@ -2358,7 +2376,7 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 		if l == nil || len(*l) == 0 {
 			continue
 		}
-		line, err := c.propertyParser(*l)
+		line, err := propParser(*l)
 		if err != nil {
 			if errors.Is(err, ErrPropertySkipped) {
 				continue
@@ -2393,7 +2411,7 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 			default:
 				if isKnownCalendarProperty(line.IANAToken) {
 					c.CalendarProperties = append(c.CalendarProperties, CalendarProperty{*line})
-				} else if err := c.unknownCalendarPropertyHandler(c, state, line); err != nil {
+				} else if err := unknownCalHandler(c, state, line); err != nil {
 					if errors.Is(err, ErrPropertySkipped) {
 						continue
 					}
@@ -2421,7 +2439,7 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 					c.Components = append(c.Components, co)
 				}
 			default:
-				if err := c.unknownCalendarPropertyHandler(c, state, line); err != nil {
+				if err := unknownCalHandler(c, state, line); err != nil {
 					if errors.Is(err, ErrPropertySkipped) {
 						continue
 					}

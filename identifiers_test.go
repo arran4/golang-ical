@@ -21,9 +21,9 @@ func TestASCIIIdentifierHelpersAndLookalikes(t *testing.T) {
 		candidate string
 		target    string
 	}{
-		{"\u0131", "I"},          // Latin small letter dotless i
+		{"\u0131", "I"},             // Latin small letter dotless i
 		{"\u017fummary", "SUMMARY"}, // Latin small letter long s
-		{"\u212a", "K"},          // Kelvin sign
+		{"\u212a", "K"},             // Kelvin sign
 		{"ur\u0131", "URI"},
 		{"da\u0131ly", "DAILY"},
 		{"\u017fu", "SU"},

@@ -66,6 +66,15 @@ func TestBackwardCompatibilityDefaultsAndMergedFeatures(t *testing.T) {
 		assert.Equal(t, "ABC\x00DEF", ToText("ABC\x00DEF"))
 	})
 
+	t.Run("default ParseCalendar structs remain comparable via Equal", func(t *testing.T) {
+		raw := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Eq//EN\r\nBEGIN:VEVENT\r\nUID:eq\r\nSUMMARY:Hi\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		c1, err := ParseCalendar(strings.NewReader(raw))
+		require.NoError(t, err)
+		c2, err := ParseCalendar(strings.NewReader(c1.Serialize()))
+		require.NoError(t, err)
+		assert.Equal(t, c1, c2)
+	})
+
 	t.Run("merged features 133 144 165 166 remain intact", func(t *testing.T) {
 		cal := NewCalendar()
 		cal.SetColor("rebeccapurple") // #144
