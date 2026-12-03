@@ -42,6 +42,14 @@ func captureMalformedPropertyParser(lines *[]string, next PropertyParser) Proper
 	}
 }
 
+func TestComponentPropertyExtended(t *testing.T) {
+	for _, input := range []string{"CUSTOM", "X-CUSTOM"} {
+		if got := ComponentPropertyExtended(input); got != "X-CUSTOM" {
+			t.Errorf("ComponentPropertyExtended(%q) = %q, want %q", input, got, "X-CUSTOM")
+		}
+	}
+}
+
 func TestTimeParsing(t *testing.T) {
 	calFile, err := TestData.Open("testdata/timeparsing.ics")
 	if err != nil {
@@ -473,10 +481,14 @@ func TestIssue52(t *testing.T) {
 		_, fn := filepath.Split(path)
 		t.Run(fn, func(t *testing.T) {
 			f, err := TestData.Open(path)
-			if err != nil && errors.Is(err, io.EOF) {
+			if err != nil {
 				t.Fatalf("Error reading file: %s", err)
 			}
-			defer f.Close()
+			defer func() {
+				if err := f.Close(); err != nil {
+					t.Errorf("Error closing %s: %v", path, err)
+				}
+			}()
 
 			if _, err := ParseCalendar(f); err != nil && !errors.Is(err, io.EOF) {
 				t.Fatalf("Error parsing file: %s", err)
@@ -1026,5 +1038,87 @@ func BenchmarkSerialize(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		cal.Serialize()
+	}
+}
+
+func TestCategoriesAndResourcesKeepTheirValues(t *testing.T) {
+	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20240101T000000Z\r\n" +
+		"CATEGORIES:Work,Personal\r\n" +
+		"RESOURCES:Projector,Room A\\, 2nd floor\r\n" +
+		"categories:Home,Garden\r\n" +
+		"Resources:Van,Trailer\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"
+	cal, err := ParseCalendar(strings.NewReader(input))
+	if !assert.NoError(t, err) {
+		return
+	}
+	out := cal.Serialize(WithNewLineWindows)
+	assert.Contains(t, out, "CATEGORIES:Work,Personal\r\n")
+	assert.Contains(t, out, "RESOURCES:Projector,Room A\\, 2nd floor\r\n")
+	assert.Contains(t, out, "categories:Home,Garden\r\n")
+	assert.Contains(t, out, "Resources:Van,Trailer\r\n")
+
+	// A value added with the setters stays a single value.
+	cal = NewCalendar()
+	event := cal.AddEvent("2")
+	event.AddCategory("Ideas, misc")
+	event.SetResources("Easel, large")
+	out = cal.Serialize(WithNewLineWindows)
+	assert.Contains(t, out, "CATEGORIES:Ideas\\, misc\r\n")
+	assert.Contains(t, out, "RESOURCES:Easel\\, large\r\n")
+}
+
+func TestCalendarColorIntegration(t *testing.T) {
+	tests := []struct {
+		name      string
+		iCal      string
+		wantName  string
+		wantColor string
+	}{
+		{
+			name: "None",
+			iCal: "BEGIN:VCALENDAR\nVERSION:2.0\nEND:VCALENDAR",
+		},
+		{
+			name:      "NameAndColorName",
+			iCal:      "BEGIN:VCALENDAR\nVERSION:2.0\nX-WR-CALNAME:Some Calendar\nCOLOR:lightblue\nEND:VCALENDAR",
+			wantName:  "Some Calendar",
+			wantColor: "lightblue",
+		},
+		{
+			name:      "HexColor",
+			iCal:      "BEGIN:VCALENDAR\nVERSION:2.0\nCOLOR:#123456\nEND:VCALENDAR",
+			wantColor: "#123456",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cal, err := ParseCalendar(strings.NewReader(tt.iCal))
+			if err != nil {
+				t.Fatalf("ParseCalendar error: %v", err)
+			}
+
+			// Name validation (X-WR-CALNAME is accessed via properties currently)
+			nameProp := cal.GetProperty(PropertyXWRCalName)
+			if tt.wantName != "" {
+				if nameProp == nil || nameProp.Value != tt.wantName {
+					t.Errorf("got name %v, want %v", nameProp, tt.wantName)
+				}
+			}
+
+			colorProp := cal.GetColor()
+			if tt.wantColor == "" {
+				if colorProp != nil || cal.GetColorAsString() != "" {
+					t.Errorf("expected missing COLOR property, got %v", colorProp)
+				}
+			} else {
+				if colorProp == nil {
+					t.Errorf("expected COLOR property")
+				} else if got := cal.GetColorAsString(); got != tt.wantColor {
+					t.Errorf("got color %v, want %v", got, tt.wantColor)
+				}
+			}
+		})
 	}
 }
