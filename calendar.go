@@ -2296,6 +2296,13 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 					c.Components = append(c.Components, co)
 				}
 			default:
+				// Calendar-level properties may also follow a component (some
+				// feeds put REFRESH-INTERVAL after VTIMEZONE). Accept the known
+				// ones here instead of failing the whole calendar.
+				if isLenientCalendarProperty(line.IANAToken) {
+					c.CalendarProperties = append(c.CalendarProperties, CalendarProperty{*line})
+					break
+				}
 				if err := c.unknownCalendarPropertyHandler(c, state, line); err != nil {
 					return nil, NewMalformedError(lineNo, -1, err)
 				}
@@ -2319,6 +2326,31 @@ func AcceptUnknownPropertyHandler(cal *Calendar, state string, cl *BaseProperty)
 	default:
 		return DefaultUnknownCalendarPropertyHandler(cal, state, cl)
 	}
+}
+
+// lenientCalendarProperties are the calendar-level property names accepted
+// after a component. RFC 5545 places them before components; RFC 7986 and
+// vendor feeds sometimes do not.
+var lenientCalendarProperties = map[string]bool{
+	"CALSCALE":         true,
+	"METHOD":           true,
+	"PRODID":           true,
+	"VERSION":          true,
+	"NAME":             true,
+	"REFRESH-INTERVAL": true,
+	"COLOR":            true,
+	"DESCRIPTION":      true,
+	"LAST-MODIFIED":    true,
+	"URL":              true,
+	"SOURCE":           true,
+	"TZID":             true,
+	"TIMEZONE-ID":      true,
+}
+
+// isLenientCalendarProperty reports whether name is a known calendar-level
+// property, or an X- extension, that the parser accepts after a component.
+func isLenientCalendarProperty(name string) bool {
+	return lenientCalendarProperties[name] || strings.HasPrefix(name, "X-")
 }
 
 func DefaultUnknownCalendarPropertyHandler(cal *Calendar, state string, cl *BaseProperty) error {
