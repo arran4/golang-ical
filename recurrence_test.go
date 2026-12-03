@@ -742,3 +742,245 @@ END:VCALENDAR`
 	assert.True(t, dates[0].Equal(time.Date(2023, 1, 19, 16, 30, 0, 0, time.UTC)),
 		"want 2023-01-19T16:30:00Z, got %v", dates[0])
 }
+
+func TestRecurrenceGrammarContextualAndSupportSeparation(t *testing.T) {
+	t.Run("grammar validation independent of context and support", func(t *testing.T) {
+		validRules := []string{
+			"FREQ=DAILY",
+			"FREQ=SECONDLY;BYSECOND=0,30,60;BYMINUTE=0,59;BYHOUR=0,23;COUNT=1",
+			"FREQ=MONTHLY;BYDAY=2MO,-1FR;BYMONTHDAY=-31,15,31",
+			"FREQ=YEARLY;BYYEARDAY=-366,1,366;BYMONTH=1,12",
+			"FREQ=YEARLY;BYWEEKNO=-53,1,53;BYDAY=MO;WKST=MO",
+			"FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+			"RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1",
+			"FREQ=DAILY;X-VENDOR-EXT=keepme;COUNT=3",
+		}
+		for _, r := range validRules {
+			assert.NoError(t, ValidateRecurrenceRuleString(r), "expected valid grammar for %q", r)
+		}
+
+		invalidRules := []struct {
+			name string
+			raw  string
+		}{
+			{"empty", ""},
+			{"trailing semicolon", "FREQ=DAILY;"},
+			{"missing FREQ", "COUNT=3"},
+			{"duplicate same case", "FREQ=DAILY;COUNT=2;COUNT=3"},
+			{"duplicate mixed case", "FREQ=DAILY;count=2;COUNT=3"},
+			{"duplicate FREQ mixed case", "FREQ=DAILY;freq=WEEKLY"},
+			{"COUNT and UNTIL mutually exclusive", "FREQ=DAILY;COUNT=5;UNTIL=20261231T000000Z"},
+			{"COUNT zero", "FREQ=DAILY;COUNT=0"},
+			{"COUNT negative", "FREQ=DAILY;COUNT=-2"},
+			{"INTERVAL zero", "FREQ=DAILY;INTERVAL=0"},
+			{"INTERVAL negative", "FREQ=DAILY;INTERVAL=-1"},
+			{"BYSECOND too high", "FREQ=MINUTELY;BYSECOND=61"},
+			{"BYSECOND negative", "FREQ=MINUTELY;BYSECOND=-1"},
+			{"BYMINUTE too high", "FREQ=HOURLY;BYMINUTE=60"},
+			{"BYHOUR too high", "FREQ=DAILY;BYHOUR=24"},
+			{"BYMONTHDAY zero", "FREQ=MONTHLY;BYMONTHDAY=0"},
+			{"BYMONTHDAY out of range", "FREQ=MONTHLY;BYMONTHDAY=32"},
+			{"BYYEARDAY zero", "FREQ=YEARLY;BYYEARDAY=0"},
+			{"BYYEARDAY out of range", "FREQ=YEARLY;BYYEARDAY=367"},
+			{"BYWEEKNO zero", "FREQ=YEARLY;BYWEEKNO=0"},
+			{"BYWEEKNO out of range", "FREQ=YEARLY;BYWEEKNO=54"},
+			{"BYMONTH zero", "FREQ=YEARLY;BYMONTH=0"},
+			{"BYMONTH 13 without RSCALE", "FREQ=YEARLY;BYMONTH=13"},
+			{"BYMONTH 5L without RSCALE", "FREQ=YEARLY;BYMONTH=5L"},
+			{"BYSETPOS zero", "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0"},
+			{"ordinal BYDAY with DAILY", "FREQ=DAILY;BYDAY=1MO"},
+			{"ordinal BYDAY with WEEKLY", "FREQ=WEEKLY;BYDAY=-1SU"},
+			{"ordinal BYDAY with YEARLY+BYWEEKNO", "FREQ=YEARLY;BYWEEKNO=20;BYDAY=1MO"},
+			{"BYWEEKNO with MONTHLY", "FREQ=MONTHLY;BYWEEKNO=1"},
+			{"BYYEARDAY with MONTHLY", "FREQ=MONTHLY;BYYEARDAY=10"},
+			{"BYYEARDAY with WEEKLY", "FREQ=WEEKLY;BYYEARDAY=10"},
+			{"BYYEARDAY with DAILY", "FREQ=DAILY;BYYEARDAY=10"},
+			{"BYMONTHDAY with WEEKLY", "FREQ=WEEKLY;BYMONTHDAY=1"},
+			{"BYSETPOS without other BY part", "FREQ=MONTHLY;BYSETPOS=1"},
+			{"RFC 7529 SKIP without RSCALE", "SKIP=BACKWARD;FREQ=MONTHLY;BYMONTHDAY=31"},
+			{"RFC 7529 invalid SKIP", "RSCALE=GREGORIAN;SKIP=LATER;FREQ=DAILY"},
+			{"non-standard UNTIL date Z", "FREQ=DAILY;UNTIL=20261231Z"},
+		}
+		for _, tc := range invalidRules {
+			t.Run(tc.name, func(t *testing.T) {
+				err := ValidateRecurrenceRuleString(tc.raw)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+			})
+		}
+
+		// Programmatic struct validation via RecurrenceRule.Validate()
+		assert.NoError(t, (&RecurrenceRule{Freq: FrequencyDaily, Interval: 1}).Validate())
+		assert.ErrorIs(t, (&RecurrenceRule{Freq: FrequencyDaily, Count: 2, Until: time.Now()}).Validate(), ErrInvalidRecurrenceRule)
+		assert.ErrorIs(t, (&RecurrenceRule{Freq: FrequencyWeekly, ByDay: []WeekdayNum{{OrdWeek: 1, Day: WeekdayMonday}}}).Validate(), ErrInvalidRecurrenceRule)
+	})
+
+	t.Run("unsupported extensions vs calendar preservation", func(t *testing.T) {
+		rawICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//RFC7529//EN\r\nBEGIN:VEVENT\r\nUID:rscale-1\r\nDTSTART;TZID=Asia/Tokyo:20250129T090000\r\nRRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+		// Raw calendar parsing and serialization preserve RFC 7529 RRULE verbatim without data loss.
+		cal, err := ParseCalendar(strings.NewReader(rawICS))
+		require.NoError(t, err)
+		out := cal.Serialize(WithLineLength(0), WithNewLineWindows)
+		assert.Contains(t, out, "RRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3\r\n")
+		roundTrip, err := ParseCalendar(strings.NewReader(cal.Serialize(WithNewLineWindows)))
+		require.NoError(t, err)
+		assert.Equal(t, "RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3", roundTrip.Events()[0].GetProperty(ComponentPropertyRrule).Value)
+
+		// Grammar validation succeeds on valid RFC 7529 syntax.
+		rawRule := cal.Events()[0].GetProperty(ComponentPropertyRrule).Value
+		require.NoError(t, ValidateRecurrenceRuleString(rawRule))
+
+		// Typed RecurrenceRule parsing rejects RSCALE/SKIP instead of silently ignoring them.
+		_, err = cal.Events()[0].GetRRules()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrUnsupportedRecurrenceRule)
+
+		// CheckRecurrenceRuleSupport distinguishes RFC 7529 and unknown extensions from standard parts.
+		assert.ErrorIs(t, CheckRecurrenceRuleSupport("FREQ=DAILY;X-FOO=bar"), ErrUnsupportedRecurrenceRule)
+		assert.NoError(t, CheckRecurrenceRuleSupport("FREQ=DAILY;COUNT=2"))
+	})
+
+	t.Run("contextual validation across DTSTART value types and component types", func(t *testing.T) {
+		dateStart := CivilDate{Year: 2026, Month: 12, Day: 1}
+		floatStart := FloatingDateTime{Year: 2026, Month: 12, Day: 1, Hour: 9}
+		utcStart := UTCDateTime{Time: time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)}
+		ny, err := time.LoadLocation("America/New_York")
+		require.NoError(t, err)
+		zonedStart := ZonedDateTime{Year: 2026, Month: 12, Day: 1, Hour: 9, TZID: "America/New_York", Location: ny}
+
+		assert.NoError(t, ValidateRecurrenceRuleContext("FREQ=DAILY;UNTIL=20261231", RecurrenceContext{ComponentType: ComponentVEvent, DTStart: dateStart}))
+		assert.NoError(t, ValidateRecurrenceRuleContext("FREQ=DAILY;UNTIL=20261231T090000", RecurrenceContext{ComponentType: ComponentVEvent, DTStart: floatStart}))
+		assert.NoError(t, ValidateRecurrenceRuleContext("FREQ=DAILY;UNTIL=20261231T140000Z", RecurrenceContext{ComponentType: ComponentVTodo, DTStart: utcStart}))
+		assert.NoError(t, ValidateRecurrenceRuleContext("FREQ=DAILY;UNTIL=20261231T140000Z", RecurrenceContext{ComponentType: ComponentVJournal, DTStart: zonedStart}))
+		assert.NoError(t, ValidateRecurrenceRuleContext("FREQ=YEARLY;UNTIL=20261231T070000Z", RecurrenceContext{ComponentType: ComponentDaylight, DTStart: floatStart}))
+
+		// Sub-daily rules with DATE DTSTART fail context validation.
+		assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=HOURLY;COUNT=3", RecurrenceContext{ComponentType: ComponentVEvent, DTStart: dateStart}), ErrInvalidRecurrenceRule)
+		assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=DAILY;BYHOUR=9", RecurrenceContext{ComponentType: ComponentVEvent, DTStart: dateStart}), ErrInvalidRecurrenceRule)
+
+		// Unsupported components for RRULE (VFREEBUSY, VALARM, VTIMEZONE).
+		assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=DAILY;COUNT=2", RecurrenceContext{ComponentType: ComponentVFreeBusy, DTStart: utcStart}), ErrInvalidRecurrenceRule)
+		assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=DAILY;COUNT=2", RecurrenceContext{ComponentType: ComponentVAlarm, DTStart: utcStart}), ErrInvalidRecurrenceRule)
+		assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=DAILY;COUNT=2", RecurrenceContext{ComponentType: ComponentVTimezone, DTStart: utcStart}), ErrInvalidRecurrenceRule)
+
+		// STANDARD / DAYLIGHT with floating UNTIL (invalid per RFC 5545 §3.6.5) vs valid UTC UNTIL.
+		std := NewStandard()
+		std.SetProperty(ComponentPropertyDtStart, "20071104T020000")
+		std.SetProperty(ComponentPropertyRrule, "FREQ=YEARLY;UNTIL=20251102T020000")
+		assert.ErrorIs(t, ValidateComponentRecurrence(std), ErrInvalidRecurrenceRule)
+		assert.ErrorIs(t, ValidateComponentRecurrence(std, ResolveUntilInStartLocation), ErrInvalidRecurrenceRule)
+		assert.NoError(t, ValidateComponentRecurrence(std, ResolveUntilInLocation(ny)))
+
+		// StrictRecurrenceRule combines support check with context validation.
+		ev := NewEvent("strict-rscale")
+		ev.SetStartAt(time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC))
+		ev.AddRrule("RSCALE=GREGORIAN;SKIP=OMIT;FREQ=MONTHLY;BYMONTHDAY=31")
+		assert.NoError(t, ValidateComponentRecurrence(ev))
+		assert.ErrorIs(t, ValidateComponentRecurrence(ev, StrictRecurrenceRule(true)), ErrUnsupportedRecurrenceRule)
+	})
+}
+
+func TestUntilResolutionContractsAndStringForStart(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	require.NoError(t, err)
+
+	zonedStart := ZonedDateTime{Year: 2026, Month: 12, Day: 1, Hour: 9, TZID: "America/New_York", Location: ny}
+	floatStart := FloatingDateTime{Year: 2026, Month: 12, Day: 1, Hour: 9}
+	dateStart := CivilDate{Year: 2026, Month: 12, Day: 1}
+
+	// Example from specification: TZID DTSTART paired with floating UNTIL must NOT silently turn into Z.
+	rule, origUntil, err := ParseRecurrenceRuleWithTemporal("FREQ=DAILY;UNTIL=20261231T090000")
+	require.NoError(t, err)
+
+	_, err = rule.StringForStart(zonedStart, WithOriginalUntil(origUntil))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+	assert.ErrorIs(t, err, ErrInvalidValueType)
+
+	// PreserveUntil retains original floating representation without silent UTC rewrite.
+	preserved, err := rule.StringForStart(zonedStart, WithOriginalUntil(origUntil), PreserveUntil)
+	require.NoError(t, err)
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T090000", preserved)
+
+	// ConvertUnambiguousUntil rejects floating UNTIL -> UTC, but converts explicit ZonedDateTime UNTIL -> UTC.
+	_, err = rule.StringForStart(zonedStart, WithOriginalUntil(origUntil), ConvertUnambiguousUntil)
+	assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+
+	zonedUntil := ZonedDateTime{Year: 2026, Month: 12, Day: 31, Hour: 9, TZID: "Asia/Tokyo", Location: tokyo}
+	converted, err := rule.StringForStart(zonedStart, WithOriginalUntil(zonedUntil), ConvertUnambiguousUntil)
+	require.NoError(t, err)
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T000000Z", converted)
+
+	// ResolveUntilInStartLocation interprets floating UNTIL in America/New_York (-05:00 -> 14:00:00Z).
+	resolvedStart, err := rule.StringForStart(zonedStart, WithOriginalUntil(origUntil), ResolveUntilInStartLocation)
+	require.NoError(t, err)
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T140000Z", resolvedStart)
+
+	// STANDARD / DAYLIGHT observances reject ResolveUntilInStartLocation (local DTSTART has no TZID),
+	// while ResolveUntilInLocation(ny) resolves unambiguously.
+	_, err = rule.StringForStart(floatStart, ComponentStandard, WithOriginalUntil(origUntil))
+	assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+	_, err = rule.StringForStart(floatStart, ComponentStandard, WithOriginalUntil(origUntil), ResolveUntilInStartLocation)
+	assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+	stdResolved, err := rule.StringForStart(floatStart, ComponentStandard, WithOriginalUntil(origUntil), ResolveUntilInLocation(ny))
+	require.NoError(t, err)
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T140000Z", stdResolved)
+
+	// ResolveUntilInLocation rejects nil location and DATE <-> DATE-TIME conversions.
+	_, err = rule.StringForStart(zonedStart, WithOriginalUntil(origUntil), ResolveUntilInLocation(nil))
+	assert.ErrorIs(t, err, ErrInvalidOpArg)
+	_, err = rule.StringForStart(dateStart, WithOriginalUntil(origUntil), ResolveUntilInLocation(ny))
+	assert.ErrorIs(t, err, ErrInvalidValueType)
+
+	// Custom UntilResolver receives complete UntilResolutionContext metadata.
+	customOut, err := rule.StringForStart(zonedStart, WithOriginalUntil(origUntil), UntilResolver(func(ctx UntilResolutionContext, _ ...any) (TemporalValue, error) {
+		assert.Equal(t, UntilFormUTCDateTime, ctx.ExpectedForm)
+		assert.ErrorIs(t, ctx.Reason, ErrInvalidRecurrenceRule)
+		assert.Equal(t, "20261231T090000", ctx.OriginalUntil.String())
+		return UTCDateTime{Time: time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)}, nil
+	}))
+	require.NoError(t, err)
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T235959Z", customOut)
+
+	// RecurrenceRule.String() continues emitting UTC Z per #154 regardless of DTSTART helpers.
+	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T090000Z", rule.String())
+}
+
+// TestFutureRecurrenceSpecification documents planned full recurrence-engine
+// semantics (RFC 5545 Erratum 4271, RFC 7529 SKIP, BYSETPOS, inclusive UNTIL,
+// and bounded queries on unbounded rules) without adding dummy production APIs.
+func TestFutureRecurrenceSpecification(t *testing.T) {
+	t.Run("RFC 7529 SKIP=FORWARD and SKIP=BACKWARD", func(t *testing.T) {
+		cal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VEVENT\r\nUID:skip-spec\r\nDTSTART;VALUE=DATE:20250131\r\nRRULE:RSCALE=GREGORIAN;SKIP=BACKWARD;FREQ=MONTHLY;BYMONTHDAY=31;COUNT=4\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		_ = cal
+		// Expected with SKIP=BACKWARD: 2025-01-31, 2025-02-28, 2025-03-31, 2025-04-30.
+		// Expected with SKIP=FORWARD:  2025-01-31, 2025-03-01, 2025-03-31, 2025-05-01.
+		// Needs native RFC 7529 RSCALE/SKIP expansion in recurrence evaluator before enabling.
+		t.Skip("RFC 7529 RSCALE/SKIP expansion not yet implemented in PR #170")
+	})
+
+	t.Run("RFC 5545 Erratum 4271 nonexistent DST gap vs invalid calendar date", func(t *testing.T) {
+		calGap := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VEVENT\r\nUID:dst-gap\r\nDTSTART;TZID=America/New_York:20250308T023000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		_ = calGap
+		// Expected per Erratum 4271: 2025-03-09 02:30 wall clock falls in spring-forward gap
+		// and MUST resolve using pre-transition EST (-05:00) offset -> 2025-03-09T03:30:00-04:00 (07:30Z)
+		// and count toward COUNT=3 (ending 2025-03-10T02:30:00-04:00), NOT be dropped.
+		// By contrast, FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30 is an invalid Gregorian calendar date
+		// and is omitted when SKIP=OMIT (default RFC 5545 behavior).
+		// Needs native RRULE expansion reusing resolveLocalWallClock before enabling.
+		t.Skip("Native RRULE expansion for RFC 5545 Erratum 4271 not yet implemented in PR #170")
+	})
+
+	t.Run("complex BYSETPOS inclusive UNTIL and bounded query", func(t *testing.T) {
+		cal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VEVENT\r\nUID:bysetpos-until\r\nDTSTART:20250101T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;UNTIL=20250331T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		_ = cal
+		// Expected occurrences (inclusive UNTIL): 2025-01-31T09:00Z, 2025-02-28T09:00Z, 2025-03-31T09:00Z.
+		// Also unbounded rules (no COUNT/UNTIL) queried over [windowStart, windowEnd] must terminate
+		// after passing windowEnd without infinite iteration.
+		// Needs bounded native recurrence expander / occurrence iterator before enabling.
+		t.Skip("Native BYSETPOS and bounded RRULE expansion not yet implemented in PR #170")
+	})
+}

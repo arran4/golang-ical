@@ -900,11 +900,63 @@ func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([
 	if len(props) == 0 {
 		return nil, nil
 	}
+
+	var (
+		hasDTStart    bool
+		dtStartIsDate bool
+	)
+	if cfg.strict {
+		if startProp := cb.GetProperty(ComponentPropertyDtStart); startProp != nil {
+			startVT, err := startProp.ResolveValueType(AmbiguityReject)
+			if err != nil {
+				return nil, fmt.Errorf("validating %s against DTSTART: %w", prop, err)
+			}
+			hasDTStart = true
+			dtStartIsDate = canonicalValueDataType(string(startVT)) == ValueDataTypeDate
+		}
+	}
+
 	var values []RecurrenceDateValue
 	for _, p := range props {
+		var (
+			declaredVT ValueDataType
+			explicitVT bool
+		)
+		if cfg.strict {
+			vt, err := p.ResolveValueType(AmbiguityReject)
+			if err != nil {
+				return nil, fmt.Errorf("parsing %s VALUE parameter: %w", prop, err)
+			}
+			_, explicitVT, _ = lookupParameterValues(p.ICalParameters, ParameterValue, AmbiguityReject, nil)
+			declaredVT = ValueDataType(canonicalValueDataType(string(vt)))
+			if !explicitVT {
+				declaredVT = ValueDataTypeDateTime
+			}
+			switch prop {
+			case ComponentPropertyExdate:
+				if declaredVT != ValueDataTypeDate && declaredVT != ValueDataTypeDateTime {
+					return nil, fmt.Errorf("%w: EXDATE does not permit VALUE=%s", ErrInvalidValueType, declaredVT)
+				}
+			case ComponentPropertyRdate:
+				if declaredVT != ValueDataTypeDate && declaredVT != ValueDataTypeDateTime && declaredVT != ValueDataTypePeriod {
+					return nil, fmt.Errorf("%w: RDATE does not permit VALUE=%s", ErrInvalidValueType, declaredVT)
+				}
+			}
+			if hasDTStart {
+				if dtStartIsDate && declaredVT != ValueDataTypeDate {
+					return nil, fmt.Errorf("%w: %s VALUE=%s is incompatible with DATE DTSTART", ErrInvalidValueType, prop, declaredVT)
+				}
+				if !dtStartIsDate && declaredVT == ValueDataTypeDate {
+					return nil, fmt.Errorf("%w: %s VALUE=DATE is incompatible with DATE-TIME DTSTART", ErrInvalidValueType, prop)
+				}
+			}
+		} else {
+			declaredVT = p.GetValueType()
+		}
+
 		parts := strings.Split(p.Value, ",")
 		propOps := merged
-		if p.GetValueType() == ValueDataTypeDate {
+		if declaredVT == ValueDataTypeDate {
 			propOps = append([]any{ParseAllDay(true)}, merged...)
 		}
 		for _, raw := range parts {
@@ -915,7 +967,7 @@ func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([
 				}
 				continue
 			}
-			parsed, err := parseRecurrenceDateValue(value, p.ICalParameters, propOps...)
+			parsed, err := parseRecurrenceDateValueForProperty(prop, declaredVT, explicitVT, cfg.strict, value, p.ICalParameters, propOps...)
 			if err != nil {
 				return nil, fmt.Errorf("parsing %s value %q: %w", prop, value, err)
 			}

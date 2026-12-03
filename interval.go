@@ -24,17 +24,31 @@ type BaseOccurrenceOnly bool
 
 // RecurrenceEvaluator evaluates whether point falls within an expanded
 // recurring event when RRULE or EXRULE properties are present.
+//
+// Precedence in VEvent.IsDuring:
+//  1. BaseOccurrenceOnly(true) skips RRULE/EXRULE and evaluates only the base interval.
+//  2. When RRULE or EXRULE is present and RecurrenceEvaluator is provided, the
+//     callback is invoked with callback-safe options (evaluator options stripped
+//     to prevent accidental self-recursion).
+//  3. Without RecurrenceEvaluator, RRULE/EXRULE events return ErrRecurrenceEvaluationUnsupported.
 type RecurrenceEvaluator func(event *VEvent, point time.Time, ops ...any) (bool, error)
 
-// OccurrenceConflictResolver resolves contradictory explicit PERIOD durations
-// for RDATE entries sharing the same start identity.
+// OccurrenceConflictResolver maps competing or conflicting interval
+// representations sharing the same original occurrence identity into an
+// effective scheduled EventInterval.
+//
+// Changing the returned Start or End modifies only the effective scheduled
+// interval, while preserving the occurrence's original recurrence identity for
+// EXDATE exclusion matching. Returned intervals must be positive and non-zero
+// (End after Start), or IsDuring returns ErrInvalidEventInterval.
 type OccurrenceConflictResolver func(existing, incoming EventInterval) (EventInterval, error)
 
 type intervalOptions struct {
-	baseOnly         bool
-	evaluator        RecurrenceEvaluator
-	conflictResolver OccurrenceConflictResolver
-	temporalOps      []any
+	baseOnly              bool
+	strictRecurrenceDates bool
+	evaluator             RecurrenceEvaluator
+	conflictResolver      OccurrenceConflictResolver
+	temporalOps           []any
 }
 
 func parseIntervalOptions(ops ...any) (intervalOptions, error) {
@@ -43,6 +57,11 @@ func parseIntervalOptions(ops ...any) (intervalOptions, error) {
 		switch v := op.(type) {
 		case BaseOccurrenceOnly:
 			cfg.baseOnly = bool(v)
+		case StrictRecurrenceDates:
+			cfg.strictRecurrenceDates = bool(v)
+			if cfg.strictRecurrenceDates {
+				cfg.temporalOps = append(cfg.temporalOps, StrictTemporalOption(true))
+			}
 		case RecurrenceEvaluator:
 			cfg.evaluator = v
 		case func(*VEvent, time.Time, ...any) (bool, error):
@@ -61,6 +80,22 @@ func parseIntervalOptions(ops ...any) (intervalOptions, error) {
 	return cfg, nil
 }
 
+func stripEvaluatorOptions(ops []any) []any {
+	if len(ops) == 0 {
+		return nil
+	}
+	out := make([]any, 0, len(ops))
+	for _, op := range ops {
+		switch op.(type) {
+		case RecurrenceEvaluator, func(*VEvent, time.Time, ...any) (bool, error):
+			continue
+		default:
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
 // Interval resolves the base DTSTART/DTEND/DURATION interval of event using
 // RFC 5545 §3.6.1 half-open [Start, End) semantics.
 func (event *VEvent) Interval(ops ...any) (EventInterval, error) {
@@ -71,14 +106,14 @@ func (event *VEvent) Interval(ops ...any) (EventInterval, error) {
 	if err != nil {
 		return EventInterval{}, err
 	}
-	interval, _, _, _, err := event.resolveBaseInterval(cfg.temporalOps...)
+	interval, _, _, _, _, err := event.resolveBaseInterval(cfg.temporalOps...)
 	return interval, err
 }
 
-func (event *VEvent) resolveBaseInterval(ops ...any) (EventInterval, *Duration, bool, int, error) {
+func (event *VEvent) resolveBaseInterval(ops ...any) (EventInterval, TemporalValue, *Duration, bool, int, error) {
 	merged := event.temporalOptions(ops...)
 	if _, err := parseTemporalOptions(merged...); err != nil {
-		return EventInterval{}, nil, false, 0, err
+		return EventInterval{}, nil, nil, false, 0, err
 	}
 
 	starts := event.GetProperties(ComponentPropertyDtStart)
@@ -86,48 +121,48 @@ func (event *VEvent) resolveBaseInterval(ops ...any) (EventInterval, *Duration, 
 	durations := event.GetProperties(ComponentPropertyDuration)
 
 	if len(starts) == 0 {
-		return EventInterval{}, nil, false, 0, fmt.Errorf("%w: missing DTSTART", ErrStartAndEndDateNotDefined)
+		return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: missing DTSTART", ErrStartAndEndDateNotDefined)
 	}
 	if len(starts) > 1 {
-		return EventInterval{}, nil, false, 0, fmt.Errorf("%w: duplicate DTSTART", ErrInvalidEventInterval)
+		return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: duplicate DTSTART", ErrInvalidEventInterval)
 	}
 	if len(ends) > 1 {
-		return EventInterval{}, nil, false, 0, fmt.Errorf("%w: duplicate DTEND", ErrInvalidEventInterval)
+		return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: duplicate DTEND", ErrInvalidEventInterval)
 	}
 	if len(durations) > 1 {
-		return EventInterval{}, nil, false, 0, fmt.Errorf("%w: duplicate DURATION", ErrInvalidEventInterval)
+		return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: duplicate DURATION", ErrInvalidEventInterval)
 	}
 	if len(ends) == 1 && len(durations) == 1 {
-		return EventInterval{}, nil, false, 0, fmt.Errorf("%w: %w", ErrInvalidEventInterval, ErrConflictingDurationAndEnd)
+		return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: %w", ErrInvalidEventInterval, ErrConflictingDurationAndEnd)
 	}
 
 	startProp := starts[0]
 	startTV, err := parseTemporalValue(startProp.Value, startProp.ICalParameters, startProp.GetValueType() == ValueDataTypeDate, merged...)
 	if err != nil {
-		return EventInterval{}, nil, false, 0, err
+		return EventInterval{}, nil, nil, false, 0, err
 	}
 	startCD, startIsDate := startTV.(CivilDate)
 	start, err := startTV.ResolveTime(merged...)
 	if err != nil {
-		return EventInterval{}, nil, false, 0, err
+		return EventInterval{}, nil, nil, false, 0, err
 	}
 
 	if len(ends) == 1 {
 		endProp := ends[0]
 		endTV, err := parseTemporalValue(endProp.Value, endProp.ICalParameters, endProp.GetValueType() == ValueDataTypeDate, merged...)
 		if err != nil {
-			return EventInterval{}, nil, false, 0, err
+			return EventInterval{}, nil, nil, false, 0, err
 		}
 		endCD, endIsDate := endTV.(CivilDate)
 		if startIsDate != endIsDate {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: DTSTART and DTEND must use the same value type", ErrInvalidEventInterval)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: DTSTART and DTEND must use the same value type", ErrInvalidEventInterval)
 		}
 		end, err := endTV.ResolveTime(merged...)
 		if err != nil {
-			return EventInterval{}, nil, false, 0, err
+			return EventInterval{}, nil, nil, false, 0, err
 		}
 		if !end.After(start) {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: DTEND (%v) must be after DTSTART (%v)", ErrInvalidEventInterval, end, start)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: DTEND (%v) must be after DTSTART (%v)", ErrInvalidEventInterval, end, start)
 		}
 		allDayDays := 0
 		if startIsDate {
@@ -135,41 +170,52 @@ func (event *VEvent) resolveBaseInterval(ops ...any) (EventInterval, *Duration, 
 			eUTC := time.Date(endCD.Year, endCD.Month, endCD.Day, 0, 0, 0, 0, time.UTC)
 			allDayDays = int(eUTC.Sub(sUTC) / (24 * time.Hour))
 		}
-		return EventInterval{Start: start, End: end, AllDay: startIsDate}, nil, true, allDayDays, nil
+		return EventInterval{Start: start, End: end, AllDay: startIsDate}, startTV, nil, true, allDayDays, nil
 	}
 
 	if len(durations) == 1 {
 		dur, err := ParseDuration(durations[0].Value)
 		if err != nil {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: %w", ErrInvalidEventInterval, err)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: %w", ErrInvalidEventInterval, err)
 		}
 		if dur.IsNegative() || dur.IsZero() {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: VEVENT DURATION must be positive", ErrInvalidEventInterval)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: VEVENT DURATION must be positive", ErrInvalidEventInterval)
 		}
 		if startIsDate && dur.HasClock() {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: DATE DTSTART cannot use DURATION with time components", ErrInvalidEventInterval)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: DATE DTSTART cannot use DURATION with time components", ErrInvalidEventInterval)
 		}
 		end := dur.AddTo(start)
 		if !end.After(start) {
-			return EventInterval{}, nil, false, 0, fmt.Errorf("%w: computed end (%v) must be after DTSTART (%v)", ErrInvalidEventInterval, end, start)
+			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: computed end (%v) must be after DTSTART (%v)", ErrInvalidEventInterval, end, start)
 		}
-		return EventInterval{Start: start, End: end, AllDay: startIsDate}, &dur, false, 0, nil
+		return EventInterval{Start: start, End: end, AllDay: startIsDate}, startTV, &dur, false, 0, nil
 	}
 
 	if startIsDate {
 		endDate := startCD.AddDays(1)
 		end, err := endDate.ResolveTime(merged...)
 		if err != nil {
-			return EventInterval{}, nil, false, 0, err
+			return EventInterval{}, nil, nil, false, 0, err
 		}
-		return EventInterval{Start: start, End: end, AllDay: true}, nil, false, 1, nil
+		return EventInterval{Start: start, End: end, AllDay: true}, startTV, nil, false, 1, nil
 	}
 
-	return EventInterval{Start: start, End: start, AllDay: false}, nil, false, 0, nil
+	return EventInterval{Start: start, End: start, AllDay: false}, startTV, nil, false, 0, nil
 }
 
 // IsDuring reports whether point falls inside the event's active occurrence
 // interval(s) using half-open [Start, End) RFC 5545 semantics.
+//
+// Scope and limitations:
+//   - Evaluates the base interval (or BaseOccurrenceOnly(true)) and explicit
+//     RDATE/EXDATE entries on this single VEvent without mutating stored
+//     properties.
+//   - Does not expand RRULE or legacy EXRULE rules directly: provide a
+//     RecurrenceEvaluator callback, or BaseOccurrenceOnly(true) to inspect only
+//     the base DTSTART interval.
+//   - Does not perform calendar-wide detached-instance overrides (UID +
+//     RECURRENCE-ID, cancellations, RANGE=THISANDFUTURE) or custom VTIMEZONE
+//     rule expansion across components.
 func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 	if event == nil {
 		return false, ErrStartAndEndDateNotDefined
@@ -179,62 +225,141 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 		return false, err
 	}
 
-	base, baseDur, hasExplicitEnd, baseAllDayDays, err := event.resolveBaseInterval(cfg.temporalOps...)
-	if err != nil {
-		return false, err
-	}
-
 	if cfg.baseOnly {
+		base, _, _, _, _, err := event.resolveBaseInterval(cfg.temporalOps...)
+		if err != nil {
+			return false, err
+		}
 		return base.Contains(point), nil
 	}
 
-	if len(event.GetProperties(ComponentPropertyRrule)) > 0 || len(event.GetProperties(ComponentPropertyExrule)) > 0 {
+	rrules := event.GetProperties(ComponentPropertyRrule)
+	exrules := event.GetProperties(ComponentPropertyExrule)
+	if len(rrules) > 0 || len(exrules) > 0 {
+		// Validate base interval before delegating or reporting unsupported recurrence.
+		if _, _, _, _, _, err := event.resolveBaseInterval(cfg.temporalOps...); err != nil {
+			return false, err
+		}
 		if cfg.evaluator != nil {
-			return cfg.evaluator(event, point, ops...)
+			return cfg.evaluator(event, point, stripEvaluatorOptions(ops)...)
+		}
+		for _, rp := range rrules {
+			if err := CheckRecurrenceRuleSupport(rp.Value); err != nil {
+				return false, fmt.Errorf("%w: %w", ErrRecurrenceEvaluationUnsupported, err)
+			}
+		}
+		for _, ep := range exrules {
+			if err := CheckRecurrenceRuleSupport(ep.Value); err != nil {
+				return false, fmt.Errorf("%w: %w", ErrRecurrenceEvaluationUnsupported, err)
+			}
 		}
 		return false, fmt.Errorf("%w: RRULE/EXRULE present on event", ErrRecurrenceEvaluationUnsupported)
 	}
 
-	exVals, err := event.GetExDateValues(cfg.temporalOps...)
+	occurrences, err := event.resolveEffectiveOccurrences(cfg)
 	if err != nil {
 		return false, err
 	}
+	for _, occ := range occurrences {
+		if occ.interval.Contains(point) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
-	rVals, err := event.GetRDateValues(cfg.temporalOps...)
+type resolvedOccurrence struct {
+	identity       occurrenceIdentity
+	interval       EventInterval
+	explicitPeriod bool
+}
+
+type occurrenceDomain uint8
+
+const (
+	occurrenceDomainDate occurrenceDomain = iota + 1
+	occurrenceDomainFloatingDateTime
+	occurrenceDomainAbsoluteDateTime
+)
+
+type occurrenceIdentity struct {
+	domain   occurrenceDomain
+	original TemporalValue
+	date     CivilDate
+	instant  time.Time
+}
+
+func newOccurrenceIdentity(tv TemporalValue, resolved time.Time) occurrenceIdentity {
+	id := occurrenceIdentity{
+		original: tv,
+		instant:  resolved.UTC(),
+	}
+	switch v := tv.(type) {
+	case CivilDate:
+		id.domain = occurrenceDomainDate
+		id.date = v
+	case FloatingDateTime:
+		id.domain = occurrenceDomainFloatingDateTime
+	case *FloatingDateTime:
+		id.domain = occurrenceDomainFloatingDateTime
+	default:
+		if tv != nil && tv.ValueType() == ValueDataTypeDate {
+			id.domain = occurrenceDomainDate
+			id.date = CivilDate{Year: resolved.Year(), Month: resolved.Month(), Day: resolved.Day()}
+		} else {
+			id.domain = occurrenceDomainAbsoluteDateTime
+		}
+	}
+	return id
+}
+
+func (a occurrenceIdentity) equal(b occurrenceIdentity) bool {
+	if a.domain != b.domain {
+		return false
+	}
+	if a.domain == occurrenceDomainDate {
+		return a.date == b.date
+	}
+	return a.instant.Equal(b.instant)
+}
+
+func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolvedOccurrence, error) {
+	base, startTV, baseDur, hasExplicitEnd, baseAllDayDays, err := event.resolveBaseInterval(cfg.temporalOps...)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
-	type resolvedOccurrence struct {
-		interval       EventInterval
-		explicitPeriod bool
-		hasDate        bool
-		date           CivilDate
+	dateOps := cfg.temporalOps
+	if cfg.strictRecurrenceDates {
+		dateOps = append(append([]any(nil), cfg.temporalOps...), StrictRecurrenceDates(true))
+	}
+
+	exVals, err := event.GetExDateValues(dateOps...)
+	if err != nil {
+		return nil, err
+	}
+
+	rVals, err := event.GetRDateValues(dateOps...)
+	if err != nil {
+		return nil, err
 	}
 
 	candidates := make([]resolvedOccurrence, 0, 1+len(rVals))
-	baseCand := resolvedOccurrence{interval: base}
-	if base.AllDay {
-		if startProp := event.GetProperty(ComponentPropertyDtStart); startProp != nil {
-			if tv, err := ParseTemporalValue(&startProp.BaseProperty, event.temporalOptions(cfg.temporalOps...)...); err == nil {
-				if cd, ok := tv.(CivilDate); ok {
-					baseCand.hasDate = true
-					baseCand.date = cd
-				}
-			}
-		}
-	}
-	candidates = append(candidates, baseCand)
+	candidates = append(candidates, resolvedOccurrence{
+		identity: newOccurrenceIdentity(startTV, base.Start),
+		interval: base,
+	})
 
 	var baseClockDuration time.Duration
 	if hasExplicitEnd {
 		baseClockDuration = base.End.Sub(base.Start)
 	}
 
+	resolvedTemporalOps := event.temporalOptions(cfg.temporalOps...)
 	for _, rv := range rVals {
 		occStart, err := rv.StartTime()
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		var occEnd time.Time
 		isPeriod := false
@@ -243,16 +368,16 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 			isPeriod = true
 			occEnd, err = p.EndTime()
 			if err != nil {
-				return false, err
+				return nil, err
 			}
 			if !occEnd.After(occStart) {
-				return false, fmt.Errorf("%w: RDATE period end (%v) must be after start (%v)", ErrInvalidEventInterval, occEnd, occStart)
+				return nil, fmt.Errorf("%w: RDATE period end (%v) must be after start (%v)", ErrInvalidEventInterval, occEnd, occStart)
 			}
 		default:
 			switch {
 			case baseDur != nil:
 				if rv.AllDay() && baseDur.HasClock() {
-					return false, fmt.Errorf("%w: DATE RDATE cannot use DURATION with time components", ErrInvalidEventInterval)
+					return nil, fmt.Errorf("%w: DATE RDATE cannot use DURATION with time components", ErrInvalidEventInterval)
 				}
 				occEnd = baseDur.AddTo(occStart)
 			case hasExplicitEnd:
@@ -263,9 +388,9 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 				}
 			case rv.AllDay():
 				if cd, ok := rv.TemporalStart().(CivilDate); ok {
-					occEnd, err = cd.AddDays(1).ResolveTime(event.temporalOptions(cfg.temporalOps...)...)
+					occEnd, err = cd.AddDays(1).ResolveTime(resolvedTemporalOps...)
 					if err != nil {
-						return false, err
+						return nil, err
 					}
 				} else {
 					occEnd = occStart.AddDate(0, 0, 1)
@@ -276,6 +401,7 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 		}
 
 		incoming := resolvedOccurrence{
+			identity: newOccurrenceIdentity(rv.TemporalStart(), occStart),
 			interval: EventInterval{
 				Start:  occStart,
 				End:    occEnd,
@@ -283,14 +409,10 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 			},
 			explicitPeriod: isPeriod,
 		}
-		if cd, ok := rv.TemporalStart().(CivilDate); ok && rv.AllDay() {
-			incoming.hasDate = true
-			incoming.date = cd
-		}
 
 		mergedIdx := -1
 		for i := range candidates {
-			if sameOccurrenceIdentity(candidates[i].interval, candidates[i].hasDate, candidates[i].date, incoming.interval, incoming.hasDate, incoming.date) {
+			if candidates[i].identity.equal(incoming.identity) {
 				mergedIdx = i
 				break
 			}
@@ -303,9 +425,13 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 		existing := &candidates[mergedIdx]
 		switch {
 		case incoming.explicitPeriod && !existing.explicitPeriod:
-			*existing = incoming
+			*existing = resolvedOccurrence{
+				identity:       existing.identity,
+				interval:       incoming.interval,
+				explicitPeriod: true,
+			}
 		case !incoming.explicitPeriod:
-			// Duplicate non-PERIOD start collapses silently; existing explicit PERIOD
+			// Duplicate non-PERIOD start collapses cleanly; explicit PERIOD
 			// takes precedence over inherited event duration (RFC 5545 §3.8.5.3).
 		case existing.interval.End.Equal(incoming.interval.End) && existing.interval.AllDay == incoming.interval.AllDay:
 			// Identical duplicate explicit PERIOD collapses cleanly.
@@ -313,78 +439,51 @@ func (event *VEvent) IsDuring(point time.Time, ops ...any) (bool, error) {
 			if cfg.conflictResolver != nil {
 				resolved, err := cfg.conflictResolver(existing.interval, incoming.interval)
 				if err != nil {
-					return false, err
+					return nil, err
+				}
+				if resolved.Start.IsZero() || resolved.End.IsZero() || !resolved.End.After(resolved.Start) {
+					return nil, fmt.Errorf("%w: OccurrenceConflictResolver returned invalid interval [%v, %v)", ErrInvalidEventInterval, resolved.Start, resolved.End)
 				}
 				existing.interval = resolved
 			} else {
-				return false, fmt.Errorf("%w: conflicting explicit PERIOD durations starting at %v (%v vs %v)", ErrInvalidEventInterval, incoming.interval.Start, existing.interval.End, incoming.interval.End)
+				return nil, fmt.Errorf("%w: conflicting explicit PERIOD durations for occurrence %v (%v vs %v)", ErrInvalidEventInterval, existing.identity.original, existing.interval.End, incoming.interval.End)
 			}
 		}
 	}
 
 	excludedSet, err := buildExclusions(exVals)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 
+	active := make([]resolvedOccurrence, 0, len(candidates))
 	for _, occ := range candidates {
-		if isOccurrenceExcluded(occ.interval, occ.hasDate, occ.date, excludedSet) {
+		if isOccurrenceExcluded(occ.identity, excludedSet) {
 			continue
 		}
-		if occ.interval.Contains(point) {
-			return true, nil
-		}
+		active = append(active, occ)
 	}
-	return false, nil
+	return active, nil
 }
 
-func sameOccurrenceIdentity(a EventInterval, aHasDate bool, aDate CivilDate, b EventInterval, bHasDate bool, bDate CivilDate) bool {
-	if aHasDate && bHasDate {
-		return aDate == bDate
-	}
-	return a.Start.Equal(b.Start)
-}
-
-type excludedTime struct {
-	instant time.Time
-	allDay  bool
-	date    CivilDate
-}
-
-func buildExclusions(exVals []RecurrenceDateValue) ([]excludedTime, error) {
+func buildExclusions(exVals []RecurrenceDateValue) ([]occurrenceIdentity, error) {
 	if len(exVals) == 0 {
 		return nil, nil
 	}
-	out := make([]excludedTime, 0, len(exVals))
+	out := make([]occurrenceIdentity, 0, len(exVals))
 	for _, ev := range exVals {
 		exStart, err := ev.StartTime()
 		if err != nil {
 			return nil, err
 		}
-		item := excludedTime{
-			instant: exStart,
-			allDay:  ev.AllDay(),
-		}
-		if cd, ok := ev.TemporalStart().(CivilDate); ok {
-			item.date = cd
-		}
-		out = append(out, item)
+		out = append(out, newOccurrenceIdentity(ev.TemporalStart(), exStart))
 	}
 	return out, nil
 }
 
-func isOccurrenceExcluded(occ EventInterval, hasDate bool, occDate CivilDate, excluded []excludedTime) bool {
+func isOccurrenceExcluded(id occurrenceIdentity, excluded []occurrenceIdentity) bool {
 	for _, ex := range excluded {
-		if hasDate && ex.allDay {
-			if occDate == ex.date {
-				return true
-			}
-			continue
-		}
-		if occ.Start.Equal(ex.instant) {
-			return true
-		}
-		if occ.AllDay && ex.allDay && occ.Start.Year() == ex.date.Year && occ.Start.Month() == ex.date.Month && occ.Start.Day() == ex.date.Day {
+		if id.equal(ex) {
 			return true
 		}
 	}

@@ -1,6 +1,7 @@
 package ics
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -384,4 +385,240 @@ func TestIsDuringRecurrenceNotSilentlyIgnored(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIsDuringOccurrenceIdentityAndConflictMapping(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	t.Run("identity matches across different timezones representing the same UTC instant", func(t *testing.T) {
+		ev := NewEvent("tz-match")
+		ev.SetProperty(ComponentPropertyDtStart, "20250601T090000", WithTZID("America/New_York")) // 13:00Z
+		require.NoError(t, ev.SetDuration(1*time.Hour))
+		// 14:00 Europe/London in BST (+01:00) == 13:00Z -> excludes NY 09:00!
+		ev.AddExdate("20250601T140000", WithTZID("Europe/London"))
+		// 15:00Z via RDATE -> included
+		ev.AddRdate("20250601T150000Z")
+
+		ok, err := ev.IsDuring(time.Date(2025, 6, 1, 13, 30, 0, 0, time.UTC))
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		ok, err = ev.IsDuring(time.Date(2025, 6, 1, 15, 30, 0, 0, time.UTC))
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+
+	t.Run("floating identity resolved consistently under fallback and isolated from zoned UTC instant", func(t *testing.T) {
+		// Floating DTSTART (09:00) + floating EXDATE (09:00) under NY fallback -> matches and excludes.
+		evFloat := NewEvent("float-ex")
+		evFloat.SetProperty(ComponentPropertyDtStart, "20250601T090000")
+		require.NoError(t, evFloat.SetDurationStr("PT1H"))
+		evFloat.AddExdate("20250601T090000")
+		ok, err := evFloat.IsDuring(time.Date(2025, 6, 1, 9, 30, 0, 0, ny), ny)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// Floating DTSTART (09:00, resolved in NY to 13:00Z) MUST NOT be merged/excluded by explicit UTC EXDATE 13:00Z
+		// because incompatible temporal domains (floating vs explicit UTC/TZID) should not silently conflate.
+		evMixedDomain := NewEvent("float-vs-utc")
+		evMixedDomain.SetProperty(ComponentPropertyDtStart, "20250601T090000")
+		require.NoError(t, evMixedDomain.SetDurationStr("PT1H"))
+		evMixedDomain.AddExdate("20250601T130000Z")
+		ok, err = evMixedDomain.IsDuring(time.Date(2025, 6, 1, 9, 30, 0, 0, ny), ny)
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		// Civil DATE DTSTART (2025-06-01) MUST NOT be excluded by UTC midnight EXDATE even when resolved with UTC fallback.
+		evDate := NewEvent("date-vs-datetime")
+		evDate.SetProperty(ComponentPropertyDtStart, "20250601", WithValue("DATE"))
+		evDate.AddExdate("20250601T000000Z")
+		ok, err = evDate.IsDuring(time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC), time.UTC)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+
+	t.Run("identity respects DST gaps and folds", func(t *testing.T) {
+		// Fall-back 2025-11-02 01:30 America/New_York resolves to first EDT occurrence (05:30Z).
+		ev := NewEvent("dst-fold")
+		ev.SetProperty(ComponentPropertyDtStart, "20251102T013000", WithTZID("America/New_York"))
+		require.NoError(t, ev.SetDuration(30*time.Minute))
+		// Matching 05:30Z EXDATE excludes the fold start.
+		ev.AddExdate("20251102T053000Z")
+		ok, err := ev.IsDuring(time.Date(2025, 11, 2, 5, 45, 0, 0, time.UTC))
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// Spring-forward gap 2025-03-09 02:30 America/New_York resolves via pre-transition offset (07:30Z).
+		evGap := NewEvent("dst-gap-id")
+		evGap.SetProperty(ComponentPropertyDtStart, "20250309T023000", WithTZID("America/New_York"))
+		require.NoError(t, evGap.SetDurationStr("PT30M"))
+		evGap.AddExdate("20250309T073000Z")
+		ok, err = evGap.IsDuring(time.Date(2025, 3, 9, 7, 45, 0, 0, time.UTC))
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// Verify occurrenceIdentity retains original TemporalValue separately from UTC instant.
+		z := ZonedDateTime{Year: 2025, Month: 6, Day: 1, Hour: 9, TZID: "America/New_York", Location: ny}
+		zRes, err := z.ResolveTime()
+		require.NoError(t, err)
+		id := newOccurrenceIdentity(z, zRes)
+		assert.Equal(t, z, id.original)
+		assert.Equal(t, time.UTC, id.instant.Location())
+	})
+
+	t.Run("OccurrenceConflictResolver maps starts ends durations validates invariants and keeps original identity", func(t *testing.T) {
+		start := time.Date(2025, 7, 1, 9, 0, 0, 0, time.UTC)
+
+		// Custom start/end correction: shifts conflicting 09:00 occurrence to [10:00, 12:00).
+		evShift := NewEvent("shift-conflict")
+		evShift.SetStartAt(start)
+		require.NoError(t, evShift.SetDuration(1*time.Hour))
+		evShift.AddRdate("20250701T090000Z/PT1H,20250701T090000Z/PT3H", WithValue("PERIOD"))
+
+		shiftResolver := OccurrenceConflictResolver(func(existing, incoming EventInterval) (EventInterval, error) {
+			return EventInterval{
+				Start: start.Add(1 * time.Hour),
+				End:   start.Add(3 * time.Hour),
+			}, nil
+		})
+		ok, err := evShift.IsDuring(start.Add(30*time.Minute), shiftResolver)
+		require.NoError(t, err)
+		assert.False(t, ok, "shifted start 10:00 should exclude 09:30")
+		ok, err = evShift.IsDuring(start.Add(90*time.Minute), shiftResolver)
+		require.NoError(t, err)
+		assert.True(t, ok, "shifted interval [10:00, 12:00) includes 10:30")
+
+		// Excluding by original start (09:00Z) STILL excludes the shifted [10:00, 12:00) occurrence,
+		// whereas EXDATE at the shifted start (10:00Z) does NOT target the original 09:00Z identity.
+		evShiftExShifted := NewEvent("shift-ex-shifted")
+		evShiftExShifted.SetStartAt(start)
+		evShiftExShifted.AddRdate("20250701T090000Z/PT1H,20250701T090000Z/PT3H", WithValue("PERIOD"))
+		evShiftExShifted.AddExdate("20250701T100000Z")
+		ok, err = evShiftExShifted.IsDuring(start.Add(90*time.Minute), shiftResolver)
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		evShiftExOrig := NewEvent("shift-ex-orig")
+		evShiftExOrig.SetStartAt(start)
+		evShiftExOrig.AddRdate("20250701T090000Z/PT1H,20250701T090000Z/PT3H", WithValue("PERIOD"))
+		evShiftExOrig.AddExdate("20250701T090000Z")
+		ok, err = evShiftExOrig.IsDuring(start.Add(90*time.Minute), shiftResolver)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// Invalid resolver result (End <= Start or zero time) fails with ErrInvalidEventInterval.
+		badResolver := OccurrenceConflictResolver(func(existing, incoming EventInterval) (EventInterval, error) {
+			return EventInterval{Start: start, End: start}, nil
+		})
+		_, err = evShift.IsDuring(start, badResolver)
+		assert.ErrorIs(t, err, ErrInvalidEventInterval)
+
+		// Source properties remain unmutated.
+		assert.Equal(t, "20250701T090000Z/PT1H,20250701T090000Z/PT3H", evShift.GetProperty(ComponentPropertyRdate).Value)
+	})
+}
+
+func TestRecurrenceEvaluatorSafeguardsAndPrecedence(t *testing.T) {
+	start := time.Date(2025, 8, 1, 9, 0, 0, 0, time.UTC)
+
+	t.Run("callback delegating back to IsDuring does not self-recurse", func(t *testing.T) {
+		ev := NewEvent("reentry")
+		ev.SetStartAt(start)
+		require.NoError(t, ev.SetDuration(1*time.Hour))
+		ev.AddRrule("FREQ=DAILY;COUNT=3")
+
+		calls := 0
+		eval := RecurrenceEvaluator(func(e *VEvent, pt time.Time, ops ...any) (bool, error) {
+			calls++
+			// Calling IsDuring with forwarded ops hits ErrRecurrenceEvaluationUnsupported rather than looping!
+			_, innerErr := e.IsDuring(pt, ops...)
+			assert.ErrorIs(t, innerErr, ErrRecurrenceEvaluationUnsupported)
+			// Calling with BaseOccurrenceOnly(true) cleanly evaluates base occurrence.
+			return e.IsDuring(pt, append(ops, BaseOccurrenceOnly(true))...)
+		})
+
+		ok, err := ev.IsDuring(start.Add(30*time.Minute), eval)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("precedence error propagation and RSCALE reporting", func(t *testing.T) {
+		ev := NewEvent("rscale-eval")
+		ev.SetStartAt(start)
+		require.NoError(t, ev.SetDuration(1*time.Hour))
+		ev.AddRrule("RSCALE=CHINESE;SKIP=FORWARD;FREQ=MONTHLY;BYMONTHDAY=31")
+
+		// Without evaluator, reports both ErrRecurrenceEvaluationUnsupported and ErrUnsupportedRecurrenceRule.
+		_, err := ev.IsDuring(start.Add(15 * time.Minute))
+		assert.ErrorIs(t, err, ErrRecurrenceEvaluationUnsupported)
+		assert.ErrorIs(t, err, ErrUnsupportedRecurrenceRule)
+
+		// BaseOccurrenceOnly takes precedence over evaluator.
+		evalBoom := RecurrenceEvaluator(func(*VEvent, time.Time, ...any) (bool, error) {
+			return false, errors.New("should not run when BaseOccurrenceOnly is true")
+		})
+		ok, err := ev.IsDuring(start.Add(15*time.Minute), BaseOccurrenceOnly(true), evalBoom)
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		// Callback errors propagate intact.
+		wantErr := errors.New("custom evaluator error")
+		_, err = ev.IsDuring(start, RecurrenceEvaluator(func(*VEvent, time.Time, ...any) (bool, error) {
+			return false, wantErr
+		}))
+		assert.ErrorIs(t, err, wantErr)
+	})
+}
+
+// TestFutureCalendarRecurrenceSpecification documents calendar-level recurrence
+// semantics (detached RECURRENCE-ID overrides, cancellations, THISANDFUTURE,
+// excluded DTSTART anchor, custom VTIMEZONE expansion) left out of PR #170.
+func TestFutureCalendarRecurrenceSpecification(t *testing.T) {
+	t.Run("detached instance reschedule cancellation RANGE=THISANDFUTURE and excluded DTSTART", func(t *testing.T) {
+		calICS := "BEGIN:VCALENDAR\r\n" +
+			"VERSION:2.0\r\n" +
+			"PRODID:-//Spec//EN\r\n" +
+			"BEGIN:VEVENT\r\n" +
+			"UID:series-1\r\n" +
+			"DTSTART:20250901T090000Z\r\n" +
+			"DURATION:PT1H\r\n" +
+			"RRULE:FREQ=DAILY;COUNT=5\r\n" +
+			"EXDATE:20250901T090000Z\r\n" +
+			"END:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\n" +
+			"UID:series-1\r\n" +
+			"RECURRENCE-ID:20250902T090000Z\r\n" +
+			"DTSTART:20250902T110000Z\r\n" +
+			"DURATION:PT2H\r\n" +
+			"END:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\n" +
+			"UID:series-1\r\n" +
+			"RECURRENCE-ID;RANGE=THISANDFUTURE:20250904T090000Z\r\n" +
+			"DTSTART:20250904T100000Z\r\n" +
+			"DURATION:PT1H\r\n" +
+			"END:VEVENT\r\n" +
+			"BEGIN:VEVENT\r\n" +
+			"UID:series-1\r\n" +
+			"RECURRENCE-ID:20250903T090000Z\r\n" +
+			"STATUS:CANCELLED\r\n" +
+			"END:VEVENT\r\n" +
+			"END:VCALENDAR\r\n"
+		_ = calICS
+		// Expected calendar-level occurrences across UID=series-1:
+		//   - 2025-09-01 excluded by EXDATE while still anchoring RRULE generation
+		//   - 2025-09-02 rescheduled from 09:00..10:00Z to 11:00..13:00Z (identified by original 09:00Z)
+		//   - 2025-09-03 cancelled by detached STATUS:CANCELLED component
+		//   - 2025-09-04 and 2025-09-05 shifted to 10:00..11:00Z via RANGE=THISANDFUTURE
+		// Needs calendar-level recurrence expansion coordinator matching UID + RECURRENCE-ID.
+		t.Skip("Calendar-wide detached RECURRENCE-ID and RANGE=THISANDFUTURE expansion not yet implemented in PR #170")
+	})
+
+	t.Run("custom VTIMEZONE observance expansion", func(t *testing.T) {
+		calICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VTIMEZONE\r\nTZID:X-Custom-DST\r\nBEGIN:STANDARD\r\nDTSTART:20201101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20200308T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n"
+		_ = calICS
+		// Needs VTIMEZONE STANDARD/DAYLIGHT RRULE evaluation to build synthetic *time.Location rules.
+		t.Skip("Custom VTIMEZONE rule-based location synthesis not yet implemented in PR #170")
+	})
 }

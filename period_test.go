@@ -134,4 +134,65 @@ func TestPeriodOptionPropagationAndValidation(t *testing.T) {
 		assert.ErrorIs(t, err, ErrInvalidDuration)
 		assert.Equal(t, "PT30M", ev.GetProperty(ComponentPropertyDuration).Value)
 	})
+
+	t.Run("strengthened StrictRecurrenceDates VALUE and DTSTART compatibility", func(t *testing.T) {
+		cases := []struct {
+			name string
+			ics  string
+		}{
+			{
+				name: "RDATE VALUE=DATE-TIME containing PERIOD",
+				ics:  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nBEGIN:VEVENT\r\nUID:s1\r\nDTSTART:20261201T090000Z\r\nRDATE;VALUE=DATE-TIME:20261201T090000Z/PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+			},
+			{
+				name: "EXDATE VALUE=PERIOD",
+				ics:  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nBEGIN:VEVENT\r\nUID:s2\r\nDTSTART:20261201T090000Z\r\nEXDATE;VALUE=PERIOD:20261201T090000Z/PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+			},
+			{
+				name: "EXDATE default value with slash period",
+				ics:  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nBEGIN:VEVENT\r\nUID:s3\r\nDTSTART:20261201T090000Z\r\nEXDATE:20261201T090000Z/PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+			},
+			{
+				name: "RDATE VALUE=PERIOD without slash",
+				ics:  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nBEGIN:VEVENT\r\nUID:s4\r\nDTSTART:20261201T090000Z\r\nRDATE;VALUE=PERIOD:20261201T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+			},
+			{
+				name: "RDATE VALUE=DATE incompatible with DATE-TIME DTSTART",
+				ics:  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\nBEGIN:VEVENT\r\nUID:s5\r\nDTSTART:20261201T090000Z\r\nRDATE;VALUE=DATE:20261202\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cal, err := ParseCalendar(strings.NewReader(tc.ics))
+				require.NoError(t, err)
+				ev := cal.Events()[0]
+
+				_, rErr := ev.GetRDateValues(StrictRecurrenceDates(true))
+				_, eErr := ev.GetExDateValues(StrictRecurrenceDates(true))
+				assert.True(t, rErr != nil || eErr != nil, "expected strict error, got rErr=%v eErr=%v", rErr, eErr)
+
+				// StrictRecurrenceDates propagates through IsDuring.
+				_, durErr := ev.IsDuring(time.Date(2026, 12, 1, 9, 30, 0, 0, time.UTC), StrictRecurrenceDates(true))
+				assert.ErrorIs(t, durErr, ErrInvalidValueType)
+
+				// Historical permissive start-only recovery (#136) still succeeds cleanly without strict flag.
+				_, rPerm := ev.GetRDates()
+				_, ePerm := ev.GetExDates()
+				assert.NoError(t, rPerm)
+				assert.NoError(t, ePerm)
+			})
+		}
+
+		// Valid RDATE;VALUE=PERIOD succeeds cleanly under StrictRecurrenceDates(true).
+		evOK := NewEvent("strict-ok")
+		evOK.SetStartAt(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+		evOK.AddRdate("20261202T090000Z/PT1H", WithValue("PERIOD"))
+		vals, err := evOK.GetRDateValues(StrictRecurrenceDates(true))
+		require.NoError(t, err)
+		require.Len(t, vals, 1)
+		ok, err := evOK.IsDuring(time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC), StrictRecurrenceDates(true))
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
 }

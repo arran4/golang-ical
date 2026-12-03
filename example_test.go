@@ -234,3 +234,38 @@ func ExampleParseRecurrenceRuleWithTemporal() {
 	// Output:
 	// DATE-TIME FREQ=WEEKLY;UNTIL=20260301T100000
 }
+
+func ExampleResolveUntilInStartLocation() {
+	ny, _ := time.LoadLocation("America/New_York")
+	dtStart := ics.ZonedDateTime{
+		Year: 2026, Month: time.December, Day: 1, Hour: 9,
+		TZID: "America/New_York", Location: ny,
+	}
+	rule, origUntil, err := ics.ParseRecurrenceRuleWithTemporal("FREQ=DAILY;UNTIL=20261231T090000")
+	if err != nil {
+		panic(err)
+	}
+
+	// Default validation rejects floating UNTIL paired with TZID DTSTART rather than guessing UTC.
+	_, rejectErr := rule.StringForStart(dtStart, ics.WithOriginalUntil(origUntil))
+	// Explicit resolver converts floating UNTIL using DTSTART's timezone.
+	resolved, err := rule.StringForStart(dtStart, ics.WithOriginalUntil(origUntil), ics.ResolveUntilInStartLocation)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(rejectErr != nil, resolved)
+	// Output:
+	// true FREQ=DAILY;UNTIL=20261231T140000Z
+}
+
+func ExampleValidateRecurrenceRuleContext() {
+	dateStart := ics.CivilDate{Year: 2026, Month: time.December, Day: 1}
+	fmt.Println(ics.ValidateRecurrenceRuleString("FREQ=HOURLY;COUNT=2") == nil)
+	fmt.Println(ics.ValidateRecurrenceRuleContext("FREQ=HOURLY;COUNT=2", ics.RecurrenceContext{
+		ComponentType: ics.ComponentVEvent,
+		DTStart:       dateStart,
+	}) == nil)
+	// Output:
+	// true
+	// false
+}

@@ -171,4 +171,9 @@ var (
 	ErrInvalidEventInterval = errors.New("invalid event interval")
 	// ErrDisallowedControlChar reports a prohibited RFC 5545 control character.
 	ErrDisallowedControlChar = errors.New("disallowed control character")
+
+	// ErrInvalidRecurrenceRule reports a syntactically or contextually invalid recurrence rule.
+	ErrInvalidRecurrenceRule = errors.New("invalid recurrence rule")
+	// ErrUnsupportedRecurrenceRule reports recurrence semantics or extensions (such as RFC 7529 RSCALE/SKIP) that are not implemented.
+	ErrUnsupportedRecurrenceRule = errors.New("unsupported recurrence rule")
 )

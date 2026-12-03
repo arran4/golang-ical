@@ -29,8 +29,10 @@ type ParseStartOnly bool
 type ParseAllDay bool
 
 // StrictRecurrenceDates enables stricter RFC 5545 validation when parsing RDATE
-// and EXDATE values (for example rejecting DATE starts on PERIODs, non-positive
-// periods, empty comma-list items, and non-UTC ends for UTC PERIOD starts).
+// and EXDATE values (validating declared VALUE types against actual entries,
+// rejecting PERIOD values on EXDATE, rejecting DATE starts on PERIODs,
+// non-positive periods, empty comma-list items, incompatible DTSTART value
+// types, and non-UTC ends for UTC PERIOD starts).
 type StrictRecurrenceDates bool
 
 // DateOccurrence represents a standalone civil DATE entry in RDATE or EXDATE.
@@ -155,14 +157,46 @@ func parseRecurrenceDateOptions(ops ...any) (recurrenceDateOptions, error) {
 }
 
 func parseRecurrenceDateValue(value string, params map[string][]string, ops ...any) (RecurrenceDateValue, error) {
+	return parseRecurrenceDateValueForProperty("", ValueDataType(""), false, false, value, params, ops...)
+}
+
+func parseRecurrenceDateValueForProperty(
+	prop ComponentProperty,
+	declaredVT ValueDataType,
+	explicitVT bool,
+	hasStrictPropMeta bool,
+	value string,
+	params map[string][]string,
+	ops ...any,
+) (RecurrenceDateValue, error) {
 	cfg, err := parseRecurrenceDateOptions(ops...)
 	if err != nil {
 		return nil, err
 	}
 
 	startRaw, endRaw, hasSlash := strings.Cut(value, "/")
+	if cfg.strict && hasStrictPropMeta {
+		if prop == ComponentPropertyExdate && (declaredVT == ValueDataTypePeriod || hasSlash) {
+			return nil, fmt.Errorf("%w: EXDATE does not permit PERIOD values (%q)", ErrInvalidValueType, value)
+		}
+		if explicitVT || prop == ComponentPropertyRdate || prop == ComponentPropertyExdate {
+			switch declaredVT {
+			case ValueDataTypePeriod:
+				if !hasSlash {
+					return nil, fmt.Errorf("%w: VALUE=PERIOD requires start/end or start/duration, got %q", ErrInvalidValueType, value)
+				}
+			case ValueDataTypeDate, ValueDataTypeDateTime, "":
+				if hasSlash {
+					return nil, fmt.Errorf("%w: VALUE=%s does not permit PERIOD entry %q", ErrInvalidValueType, effectiveRecurrenceValueType(declaredVT), value)
+				}
+			default:
+				return nil, fmt.Errorf("%w: unsupported %s VALUE=%s", ErrInvalidValueType, prop, declaredVT)
+			}
+		}
+	}
+
 	if !hasSlash {
-		return parseSingleRecurrenceDate(strings.TrimSpace(value), params, cfg)
+		return parseSingleRecurrenceDate(declaredVT, hasStrictPropMeta, strings.TrimSpace(value), params, cfg)
 	}
 
 	startStr := strings.TrimSpace(startRaw)
@@ -174,6 +208,12 @@ func parseRecurrenceDateValue(value string, params map[string][]string, ops ...a
 		return nil, fmt.Errorf("parsing period start %q: %w", startStr, err)
 	}
 
+	if cfg.strict {
+		if _, isDate := startTV.(CivilDate); isDate || cfg.expectAllDay {
+			return nil, fmt.Errorf("%w: PERIOD start must be DATE-TIME, got %q", ErrInvalidValueType, startStr)
+		}
+	}
+
 	if cfg.startOnly {
 		return wrapRecurrenceOccurrence(startTV, cfg.temporalOps), nil
 	}
@@ -181,12 +221,6 @@ func parseRecurrenceDateValue(value string, params map[string][]string, ops ...a
 	endStr := strings.TrimSpace(endRaw)
 	if endStr == "" {
 		return nil, fmt.Errorf("parsing period end %q: %w", endStr, ErrTimeValueNotMatched)
-	}
-
-	if cfg.strict {
-		if _, isDate := startTV.(CivilDate); isDate || cfg.expectAllDay {
-			return nil, fmt.Errorf("%w: PERIOD start must be DATE-TIME, got %q", ErrInvalidValueType, startStr)
-		}
 	}
 
 	if looksLikeDuration(endStr) {
@@ -248,10 +282,29 @@ func parseRecurrenceDateValue(value string, params map[string][]string, ops ...a
 	}, nil
 }
 
-func parseSingleRecurrenceDate(value string, params map[string][]string, cfg recurrenceDateOptions) (RecurrenceDateValue, error) {
+func effectiveRecurrenceValueType(declaredVT ValueDataType) ValueDataType {
+	if declaredVT == "" {
+		return ValueDataTypeDateTime
+	}
+	return declaredVT
+}
+
+func parseSingleRecurrenceDate(declaredVT ValueDataType, hasStrictPropMeta bool, value string, params map[string][]string, cfg recurrenceDateOptions) (RecurrenceDateValue, error) {
 	tv, err := parseTemporalValue(value, params, cfg.expectAllDay, cfg.temporalOps...)
 	if err != nil {
 		return nil, fmt.Errorf("parsing date-time value %q: %w", value, err)
+	}
+	if cfg.strict && hasStrictPropMeta {
+		switch effectiveRecurrenceValueType(declaredVT) {
+		case ValueDataTypeDate:
+			if _, ok := tv.(CivilDate); !ok {
+				return nil, fmt.Errorf("%w: VALUE=DATE requires YYYYMMDD value, got %q", ErrInvalidValueType, value)
+			}
+		case ValueDataTypeDateTime:
+			if _, ok := tv.(CivilDate); ok {
+				return nil, fmt.Errorf("%w: VALUE=DATE-TIME requires YYYYMMDDTHHMMSS[Z] value, got %q", ErrInvalidValueType, value)
+			}
+		}
 	}
 	return wrapRecurrenceOccurrence(tv, cfg.temporalOps), nil
 }

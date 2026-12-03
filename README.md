@@ -507,9 +507,11 @@ err = cal.SerializeTo(&customOut, ics.WithInvalidCharHandler(func(ctx ics.Invali
 cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
 ```
 
-## Formatting recurrence end dates
+## Formatting and validating recurrence rules
 
-`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`). Use `ParseRecurrenceRuleWithTemporal` to inspect whether a parsed `UNTIL` was `CivilDate`, `FloatingDateTime`, or `UTCDateTime`, and use `RecurrenceRule.StringForStart(startTemporalValue)` to format and validate `UNTIL` against `DTSTART` per RFC 5545 §3.3.10 / Erratum 4414.
+`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`). Use `ParseRecurrenceRuleWithTemporal` to inspect the native `UNTIL` form (`CivilDate`, `FloatingDateTime`, or `UTCDateTime`), and use `RecurrenceRule.StringForStart(startTemporalValue, ...)` with `WithOriginalUntil(untilTV)` to validate against `DTSTART` and component context (including requiring UTC `UNTIL` on `STANDARD` and `DAYLIGHT` observances) or apply an explicit `UntilResolver` (`PreserveUntil`, `ConvertUnambiguousUntil`, `ResolveUntilInStartLocation`, or `ResolveUntilInLocation`).
+
+Use `ValidateRecurrenceRuleString` for standalone grammar checks, `ValidateRecurrenceRuleContext` / `ValidateComponentRecurrence` for `DTSTART` and component compatibility, and `CheckRecurrenceRuleSupport` (or `StrictRecurrenceRule(true)`) to detect unsupported extensions such as RFC 7529 `RSCALE` and `SKIP`.
 
 ## Design principles
 
