@@ -743,26 +743,50 @@ func (cb *ComponentBase) getRecurrenceRules(prop ComponentProperty) ([]*Recurren
 }
 
 // GetRDates returns all RDATE times, handling both comma-separated values
-// within a single property and multiple RDATE properties.
+// within a single property and multiple RDATE properties. In the case of a
+// PERIOD it returns only the start time without requiring end/duration validation.
 func (cb *ComponentBase) GetRDates() ([]time.Time, error) {
 	return cb.GetRDatesWithOptions()
 }
 
-// GetRDatesWithOptions parses all RDATE times with optional per-call temporal
-// arguments.
+// GetRDatesWithOptions parses all RDATE start times with optional per-call
+// temporal arguments.
 func (cb *ComponentBase) GetRDatesWithOptions(ops ...any) ([]time.Time, error) {
-	return cb.getMultiTimeProp(ComponentPropertyRdate, ops...)
+	combined := append([]any{ParseStartOnly(true)}, ops...)
+	values, err := cb.getMultiTimeProp(ComponentPropertyRdate, combined...)
+	if err != nil {
+		return nil, err
+	}
+	return extractStartTimes(values)
 }
 
 // GetExDates returns all EXDATE times, handling both comma-separated values
-// within a single property and multiple EXDATE properties.
+// within a single property and multiple EXDATE properties. In the case of a
+// PERIOD it returns only the start time without requiring end/duration validation.
 func (cb *ComponentBase) GetExDates() ([]time.Time, error) {
 	return cb.GetExDatesWithOptions()
 }
 
-// GetExDatesWithOptions parses all EXDATE times with optional per-call temporal
-// arguments.
+// GetExDatesWithOptions parses all EXDATE start times with optional per-call
+// temporal arguments.
 func (cb *ComponentBase) GetExDatesWithOptions(ops ...any) ([]time.Time, error) {
+	combined := append([]any{ParseStartOnly(true)}, ops...)
+	values, err := cb.getMultiTimeProp(ComponentPropertyExdate, combined...)
+	if err != nil {
+		return nil, err
+	}
+	return extractStartTimes(values)
+}
+
+// GetRDateValues returns the parsed RDATE values, including PERIOD end/duration
+// information when present.
+func (cb *ComponentBase) GetRDateValues(ops ...any) ([]RecurrenceDateValue, error) {
+	return cb.getMultiTimeProp(ComponentPropertyRdate, ops...)
+}
+
+// GetExDateValues returns the parsed EXDATE values, including PERIOD end/duration
+// information when present.
+func (cb *ComponentBase) GetExDateValues(ops ...any) ([]RecurrenceDateValue, error) {
 	return cb.getMultiTimeProp(ComponentPropertyExdate, ops...)
 }
 
@@ -777,34 +801,42 @@ func (cb *ComponentBase) GetRecurrenceIDWithOptions(ops ...any) (time.Time, erro
 	return cb.getTimeProp(ComponentPropertyRecurrenceId, false, ops...)
 }
 
-func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([]time.Time, error) {
+func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([]RecurrenceDateValue, error) {
 	merged := cb.temporalOptions(ops...)
-	if _, err := parseTemporalOptions(merged...); err != nil {
+	cfg, err := parseRecurrenceDateOptions(merged...)
+	if err != nil {
 		return nil, err
 	}
 	props := cb.GetProperties(prop)
 	if len(props) == 0 {
 		return nil, nil
 	}
-	var times []time.Time
+	var values []RecurrenceDateValue
 	for _, p := range props {
-		values := strings.Split(p.Value, ",")
-		// Check if VALUE=DATE is explicitly set in parameters
-		isDateOnly := p.parameterHasValue(ParameterValue, string(ValueDataTypeDate))
-		for _, v := range values {
-			v = strings.TrimSpace(v)
-			if v == "" {
+		parts := strings.Split(p.Value, ",")
+		propOps := merged
+		if p.GetValueType() == ValueDataTypeDate {
+			propOps = append([]any{ParseAllDay(true)}, merged...)
+		}
+		for _, raw := range parts {
+			value := strings.TrimSpace(raw)
+			if value == "" {
+				if cfg.strict {
+					return nil, fmt.Errorf("parsing %s: empty recurrence date entry in %q", prop, p.Value)
+				}
 				continue
 			}
-			t, err := parseTimeValue(v, p.ICalParameters, isDateOnly, merged...)
+			parsed, err := parseRecurrenceDateValue(value, p.ICalParameters, propOps...)
 			if err != nil {
-				return nil, fmt.Errorf("parsing %s value %q: %w", prop, v, err)
+				return nil, fmt.Errorf("parsing %s value %q: %w", prop, value, err)
 			}
-			times = append(times, t)
+			values = append(values, parsed)
 		}
 	}
-	return times, nil
+	return values, nil
 }
+
+// ParseDurationAsTimeDuration moved to duration.go; RecurrenceDateValue moved to period.go.
 
 func (cb *ComponentBase) SetSummary(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertySummary, s, params...)
@@ -1033,14 +1065,7 @@ func (cb *ComponentBase) alarms() []*VAlarm {
 	return r
 }
 
-func (cb *ComponentBase) SetDurationStr(duration string) error {
-	_, err := ParseDuration(duration)
-	if err != nil {
-		return err
-	}
-	cb.SetProperty(ComponentPropertyDuration, duration)
-	return nil
-}
+// SetDurationStr, SetDurationStrWithOptions, SetDurationValue, and GetDuration are implemented in duration.go.
 
 type VEvent struct {
 	ComponentBase

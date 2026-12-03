@@ -153,15 +153,15 @@ func TestDurationParserRFC5545(t *testing.T) {
 		input string
 		want  Duration
 	}{
-		{"PT0S", Duration{Positive: true}},
-		{"PT2H", Duration{Positive: true, Duration: 2 * time.Hour}},
-		{"+P1DT2H", Duration{Positive: true, Days: 1, Duration: 2 * time.Hour}},
-		{"-PT15M", Duration{Positive: false, Duration: 15 * time.Minute}},
-		{"P2W", Duration{Positive: true, Days: 14}},
+		{"PT0S", Duration{}},
+		{"PT2H", Duration{Clock: 2 * time.Hour}},
+		{"+P1DT2H", Duration{Days: 1, Clock: 2 * time.Hour}},
+		{"-PT15M", Duration{Clock: -15 * time.Minute}},
+		{"P2W", Duration{Days: 14}},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			got, err := ParseDuration(tc.input)
-			if err != nil || got == nil || *got != tc.want {
+			if err != nil || got != tc.want {
 				t.Errorf("ParseDuration(%q) = %+v, %v; want %+v", tc.input, got, err, tc.want)
 			}
 		})

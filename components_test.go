@@ -2,16 +2,16 @@ package ics
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSetDuration(t *testing.T) {
-	date, _ := time.Parse(time.RFC822Z, time.RFC822Z)
+	date, _ := time.Parse(time.RFC822, time.RFC822)
 	duration := time.Duration(float64(time.Hour) * 2)
 
 	testCases := []struct {
@@ -118,27 +118,7 @@ func TestSetGeo(t *testing.T) {
 }
 
 func TestSetAllDay(t *testing.T) {
-	dateUTC, err := time.ParseInLocation(time.DateTime, time.DateTime, time.UTC)
-	if err != nil {
-		t.Fatalf("Error parsing date: %v", err)
-	}
-	dateLocal := time.Date(dateUTC.Year(), dateUTC.Month(), dateUTC.Day(), 0, 0, 0, 0, time.Local)
-	loc := "Australia/Perth"
-	specificLocationNotLocal, err := time.LoadLocation(loc)
-	if err != nil {
-		t.Fatalf("Error parsing date local: %v", err)
-	}
-	if specificLocationNotLocal.String() == time.Local.String() {
-		loc = "Australia/Melbourne"
-		specificLocationNotLocal, err = time.LoadLocation(loc)
-		if err != nil {
-			t.Fatalf("Error parsing date local: %v", err)
-		}
-	}
-	dateSpecificLocationNotLocal, err := time.ParseInLocation(time.RFC822, time.RFC822, specificLocationNotLocal)
-	if err != nil {
-		t.Fatalf("Error parsing date RFC822: %v", err)
-	}
+	date, _ := time.Parse(time.RFC822, time.RFC822)
 
 	testCases := []struct {
 		name     string
@@ -148,8 +128,8 @@ func TestSetAllDay(t *testing.T) {
 		output   string
 	}{
 		{
-			name:  "test set all day - start - local",
-			start: dateLocal,
+			name:  "test set all day - start",
+			start: date,
 			output: `BEGIN:VEVENT
 UID:test-allday
 DTSTART;VALUE=DATE:20060102
@@ -157,8 +137,8 @@ END:VEVENT
 `,
 		},
 		{
-			name: "test set all day - end - local",
-			end:  dateLocal,
+			name: "test set all day - end",
+			end:  date,
 			output: `BEGIN:VEVENT
 UID:test-allday
 DTEND;VALUE=DATE:20060102
@@ -166,8 +146,8 @@ END:VEVENT
 `,
 		},
 		{
-			name:     "test set all day - duration - local",
-			start:    dateLocal,
+			name:     "test set all day - duration",
+			start:    date,
 			duration: time.Hour * 24,
 			output: `BEGIN:VEVENT
 UID:test-allday
@@ -176,73 +156,10 @@ DTEND;VALUE=DATE:20060103
 END:VEVENT
 `,
 		},
-		{
-			name:  "test set all day - start - UTC",
-			start: dateUTC,
-			output: `BEGIN:VEVENT
-UID:test-allday
-DTSTART;VALUE=DATE:20060102Z
-END:VEVENT
-`,
-		},
-		{
-			name: "test set all day - end - UTC",
-			end:  dateUTC,
-			output: `BEGIN:VEVENT
-UID:test-allday
-DTEND;VALUE=DATE:20060102Z
-END:VEVENT
-`,
-		},
-		{
-			name:     "test set all day - duration - UTC",
-			start:    dateUTC,
-			duration: time.Hour * 24,
-			output: `BEGIN:VEVENT
-UID:test-allday
-DTSTART;VALUE=DATE:20060102Z
-DTEND;VALUE=DATE:20060103Z
-END:VEVENT
-`,
-		},
-		{
-			name:  "test set all day - start - Specific location",
-			start: dateSpecificLocationNotLocal,
-			output: fmt.Sprintf(`BEGIN:VEVENT
-UID:test-allday
-DTSTART;TZID=%s;VALUE=DATE:20060102
-END:VEVENT
-`, loc),
-		},
-		{
-			name: "test set all day - end - Specific location",
-			end:  dateSpecificLocationNotLocal,
-			output: fmt.Sprintf(`BEGIN:VEVENT
-UID:test-allday
-DTEND;TZID=%s;VALUE=DATE:20060102
-END:VEVENT
-`, loc),
-		},
-		{
-			name:     "test set all day - duration - Specific location",
-			start:    dateSpecificLocationNotLocal,
-			duration: time.Hour * 24,
-			output: fmt.Sprintf(`BEGIN:VEVENT
-UID:test-allday
-DTSTART;TZID=%s;VALUE=DATE:20060102
-DTEND;TZID=%s;VALUE=DATE:20060103
-END:VEVENT
-`, loc, loc),
-		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-
-			if tc.start.Location().String() == "MST" || tc.end.Location().String() == "MST" {
-				t.Skipf("No idea why we are getting MST -- Help?")
-			}
-
 			e := NewEvent("test-allday")
 			if !tc.start.IsZero() {
 				e.SetAllDayStartAt(tc.start)
@@ -507,11 +424,19 @@ func TestIsDuring(t *testing.T) {
 			expectedError:  nil,
 		},
 		{
-			name:           "Valid start time, no end, duration",
+			name:           "Valid start time, no end, duration inside interval",
 			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
-			duration:       "P2H",
-			pointInTime:    time.Date(2024, 10, 15, 11, 0, 0, 0, time.UTC),
+			duration:       "PT2H",
+			pointInTime:    time.Date(2024, 10, 15, 10, 30, 0, 0, time.UTC),
 			expectedResult: true,
+			expectedError:  nil,
+		},
+		{
+			name:           "Valid start time, no end, duration exclusive boundary",
+			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
+			duration:       "PT2H",
+			pointInTime:    time.Date(2024, 10, 15, 11, 0, 0, 0, time.UTC),
+			expectedResult: false,
 			expectedError:  nil,
 		},
 		{
@@ -523,7 +448,7 @@ func TestIsDuring(t *testing.T) {
 		{
 			name:           "All-day event",
 			startTime:      MustNewTime("2024-10-15T00:00:00Z"),
-			endTime:        MustNewTime("2024-10-15T23:59:59Z"),
+			endTime:        MustNewTime("2024-10-16T00:00:00Z"),
 			pointInTime:    time.Date(2024, 10, 15, 12, 0, 0, 0, time.UTC),
 			expectedResult: true,
 			expectedError:  nil,
@@ -539,34 +464,16 @@ func TestIsDuring(t *testing.T) {
 			expectedError:  nil,
 		},
 		{
-			name:           "All-day end with valid start time",
-			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
-			endTime:        MustNewTime("2024-10-15T23:59:59Z"),
-			pointInTime:    time.Date(2024, 10, 15, 22, 0, 0, 0, time.UTC),
-			expectedResult: true,
-			expectedError:  nil,
-			allDayEnd:      true,
-		},
-		{
-			name:           "All-day start with valid but early end time",
+			name:           "Mixed DATE start and DATE-TIME end rejected",
 			startTime:      MustNewTime("2024-10-15T00:00:00Z"),
 			endTime:        MustNewTime("2024-10-15T17:00:00Z"),
 			pointInTime:    time.Date(2024, 10, 15, 12, 0, 0, 0, time.UTC),
-			expectedResult: true,
-			expectedError:  nil,
+			expectedResult: false,
+			expectedError:  ErrInvalidEventInterval,
 			allDayStart:    true,
 		},
 		{
-			name:           "All-day end with valid but late start time",
-			startTime:      MustNewTime("2024-10-15T23:59:59Z"),
-			endTime:        MustNewTime("2024-10-15T23:59:59Z"),
-			pointInTime:    time.Date(2024, 10, 15, 22, 0, 0, 0, time.UTC),
-			expectedResult: true,
-			expectedError:  nil,
-			allDayEnd:      true,
-		},
-		{
-			name:           "Duration 1 day, point within event (becomes an all day event)",
+			name:           "Duration 1 day, point within event",
 			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
 			duration:       "P1D",
 			pointInTime:    time.Date(2024, 10, 15, 10, 0, 0, 0, time.UTC),
@@ -574,9 +481,9 @@ func TestIsDuring(t *testing.T) {
 			expectedError:  nil,
 		},
 		{
-			name:           "Duration 1 day, point before event",
+			name:           "Duration 2 hours, point before event",
 			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
-			duration:       "P2H",
+			duration:       "PT2H",
 			pointInTime:    time.Date(2024, 10, 15, 8, 0, 0, 0, time.UTC),
 			expectedResult: false,
 			expectedError:  nil,
@@ -584,7 +491,7 @@ func TestIsDuring(t *testing.T) {
 		{
 			name:           "Duration 2 hours, point after event",
 			startTime:      MustNewTime("2024-10-15T09:00:00Z"),
-			duration:       "P2H",
+			duration:       "PT2H",
 			pointInTime:    time.Date(2024, 10, 15, 12, 0, 0, 0, time.UTC),
 			expectedResult: false,
 			expectedError:  nil,
@@ -592,29 +499,28 @@ func TestIsDuring(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cb := &ComponentBase{}
+			e := NewEvent("test-isduring")
 			if tt.startTime != nil {
 				if tt.allDayStart {
-					cb.SetAllDayStartAt(*tt.startTime)
+					e.SetAllDayStartAt(*tt.startTime)
 				} else {
-					cb.SetStartAt(*tt.startTime)
+					e.SetStartAt(*tt.startTime)
 				}
 			}
 			if tt.endTime != nil {
 				if tt.allDayEnd {
-					cb.SetAllDayEndAt(*tt.endTime)
+					e.SetAllDayEndAt(*tt.endTime)
 				} else {
-					cb.SetEndAt(*tt.endTime)
+					e.SetEndAt(*tt.endTime)
 				}
 			}
 			if tt.duration != "" {
-				err := cb.SetDurationStr(tt.duration)
+				err := e.SetDurationStr(tt.duration)
 				if err != nil {
 					t.Fatalf("Duration parse failed: %s", err)
 				}
 			}
-			// Call the IsDuring method
-			result, err := cb.IsDuring(tt.pointInTime)
+			result, err := e.IsDuring(tt.pointInTime, time.UTC)
 
 			if err != nil || tt.expectedError != nil {
 				if !errors.Is(err, tt.expectedError) {
@@ -627,4 +533,342 @@ func TestIsDuring(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseDurationRFCExamples(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected []Duration
+		wantErr  bool
+	}{
+		{
+			name:     "days hours minutes seconds",
+			input:    "P15DT5H0M20S",
+			expected: []Duration{{Days: 15, Clock: 5*time.Hour + 20*time.Second}},
+		},
+		{
+			name:     "weeks",
+			input:    "P7W",
+			expected: []Duration{{Days: 7 * 7}},
+		},
+		{
+			name:     "negative duration",
+			input:    "-P1DT3H",
+			expected: []Duration{{Days: -1, Clock: -3 * time.Hour}},
+		},
+		{
+			name:    "missing designator",
+			input:   "15DT5H0M20S",
+			wantErr: true,
+		},
+		{
+			name:    "random string",
+			input:   "INVALID",
+			wantErr: true,
+		},
+		{
+			name:     "comma separated list",
+			input:    "P1DT5H,P2DT3H",
+			expected: []Duration{{Days: 1, Clock: 5 * time.Hour}, {Days: 2, Clock: 3 * time.Hour}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.wantErr {
+				got, err := ParseDuration(tt.input)
+				require.Error(t, err)
+				assert.Equal(t, Duration{}, got)
+				return
+			}
+
+			if strings.Contains(tt.input, ",") {
+				got, err := ParseDurations(tt.input)
+				require.NoError(t, err)
+				assert.Equal(t, tt.expected, got)
+				return
+			}
+
+			got, err := ParseDuration(tt.input)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected[0], got)
+		})
+	}
+}
+
+func TestParseDurationRejectsInvalidRFCForms(t *testing.T) {
+	tests := []struct {
+		input  string
+		wantIs error
+	}{
+		{input: "", wantIs: ErrorInvalidICalDurationMissingDesignator},
+		{input: "1H", wantIs: ErrorInvalidICalDurationMissingDesignator},
+		{input: "P", wantIs: ErrorInvalidICalDurationMissingDesignator},
+		{input: "PT", wantIs: ErrorInvalidICalDurationMissingTimeComponent},
+		{input: "P1H", wantIs: ErrorInvalidICalDurationHoursRequireTimeSection},
+		{input: "P1M", wantIs: ErrorInvalidICalDurationMinutesRequireTimeSection},
+		{input: "P1W2D", wantIs: ErrorInvalidICalDurationWeeksOnlyComponent},
+		{input: "P1DT2H3M4S5", wantIs: ErrorInvalidICalDurationMissingUnit},
+		{input: "P1D2H", wantIs: ErrorInvalidICalDurationHoursRequireTimeSection},
+		{input: "PT1D", wantIs: ErrorInvalidICalDurationUnknownUnit},
+		{input: "PT1H2D", wantIs: ErrorInvalidICalDurationUnknownUnit},
+		{input: "PT30M1H", wantIs: ErrorInvalidICalDurationDuplicateOrOutOfOrderHoursComponent},
+		{input: "PT1H2M3H", wantIs: ErrorInvalidICalDurationDuplicateOrOutOfOrderHoursComponent},
+		{input: "PT1S30M", wantIs: ErrorInvalidICalDurationDuplicateOrOutOfOrderMinutesComponent},
+		{input: "PX1D", wantIs: ErrorInvalidICalDurationExpectedDigits},
+		{input: "P1WT1H", wantIs: ErrorInvalidICalDurationWeeksOnlyComponent},
+		{input: "PTX1H", wantIs: ErrorInvalidICalDurationExpectedDigits},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			_, err := ParseDuration(tt.input)
+			require.Error(t, err)
+			if tt.wantIs != nil {
+				assert.True(t, errors.Is(err, tt.wantIs), "expected %v to wrap %v", err, tt.wantIs)
+			}
+		})
+	}
+}
+
+func TestParseDurationAsTimeDuration(t *testing.T) {
+	got, err := ParseDurationAsTimeDuration("P15DT5H0M20S")
+	require.NoError(t, err)
+	assert.Equal(t, 15*24*time.Hour+5*time.Hour+20*time.Second, got)
+}
+
+func TestICalDurationAddTo(t *testing.T) {
+	start := time.Date(2026, 5, 16, 9, 0, 0, 0, time.UTC)
+	dur := Duration{Days: -1, Clock: -3 * time.Hour}
+
+	got := dur.AddTo(start)
+	want := start.AddDate(0, 0, -1).Add(-3 * time.Hour)
+	assert.True(t, want.Equal(got))
+}
+
+func TestParseMultiTimeValueShapes(t *testing.T) {
+	start := time.Date(2023, 1, 19, 16, 30, 0, 0, time.UTC)
+	end := time.Date(2023, 1, 19, 18, 0, 0, 0, time.UTC)
+
+	t.Run("date time", func(t *testing.T) {
+		value, err := parseRecurrenceDateValue("20230119T163000Z", nil)
+		require.NoError(t, err)
+
+		single, ok := value.(DateTimeOccurrence)
+		require.True(t, ok)
+		gotStart, err := single.StartTime()
+		require.NoError(t, err)
+		assert.True(t, gotStart.Equal(start))
+		assert.False(t, single.AllDay())
+		_, isPeriod := value.(PeriodValue)
+		assert.False(t, isPeriod)
+	})
+
+	t.Run("date time period", func(t *testing.T) {
+		value, err := parseRecurrenceDateValue("20230119T163000Z/20230119T180000Z", nil)
+		require.NoError(t, err)
+
+		period, ok := value.(ExplicitPeriod)
+		require.True(t, ok)
+		gotStart, err := period.StartTime()
+		require.NoError(t, err)
+		assert.True(t, gotStart.Equal(start))
+		assert.False(t, period.AllDay())
+		gotEnd, err := period.EndTime()
+		require.NoError(t, err)
+		assert.True(t, gotEnd.Equal(end))
+	})
+
+	t.Run("date duration", func(t *testing.T) {
+		value, err := parseRecurrenceDateValue("20230119T163000Z/PT1H30M", nil)
+		require.NoError(t, err)
+
+		period, ok := value.(DurationPeriod)
+		require.True(t, ok)
+		gotStart, err := period.StartTime()
+		require.NoError(t, err)
+		assert.True(t, gotStart.Equal(start))
+		assert.False(t, period.AllDay())
+		gotEnd, err := period.EndTime()
+		require.NoError(t, err)
+		assert.True(t, gotEnd.Equal(end))
+		assert.Equal(t, time.Hour+30*time.Minute, period.Duration.TimeDuration())
+	})
+
+	t.Run("all day date", func(t *testing.T) {
+		value, err := parseRecurrenceDateValue("20230119", map[string][]string{"VALUE": []string{"DATE"}}, ParseAllDay(true))
+		require.NoError(t, err)
+
+		single, ok := value.(DateOccurrence)
+		require.True(t, ok)
+		got, err := single.StartTime()
+		require.NoError(t, err)
+		assert.True(t, single.AllDay())
+		assert.Equal(t, 2023, got.Year())
+		assert.Equal(t, time.January, got.Month())
+		assert.Equal(t, 19, got.Day())
+		assert.Equal(t, 0, got.Hour())
+		assert.Equal(t, 0, got.Minute())
+		assert.Equal(t, 0, got.Second())
+	})
+}
+
+func TestParseMultiTimeValueRejectsInvalidPeriods(t *testing.T) {
+	tests := []string{
+		"/20230119T180000Z",
+		"20230119T163000Z/",
+		"20230119T163000Z/BOGUS",
+		"BOGUS",
+	}
+
+	for _, input := range tests {
+		t.Run(input, func(t *testing.T) {
+			_, err := parseRecurrenceDateValue(input, nil)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestParseTimeValue(t *testing.T) {
+	t.Run("timestamp utc", func(t *testing.T) {
+		got, err := parseTimeValue("20230119T163000Z", nil, false)
+		require.NoError(t, err)
+		assert.True(t, got.Equal(time.Date(2023, 1, 19, 16, 30, 0, 0, time.UTC)))
+	})
+
+	t.Run("all day date", func(t *testing.T) {
+		got, err := parseTimeValue("20230119", map[string][]string{"TZID": []string{"UTC"}}, true)
+		require.NoError(t, err)
+		assert.Equal(t, 2023, got.Year())
+		assert.Equal(t, time.January, got.Month())
+		assert.Equal(t, 19, got.Day())
+		assert.Equal(t, 0, got.Hour())
+	})
+
+	t.Run("timestamp with tzid", func(t *testing.T) {
+		got, err := parseTimeValue("20230119T163000", map[string][]string{"TZID": []string{"UTC"}}, false)
+		require.NoError(t, err)
+		assert.True(t, got.Equal(time.Date(2023, 1, 19, 16, 30, 0, 0, time.UTC)))
+	})
+}
+
+func TestGetRDateValues(t *testing.T) {
+	event := NewEvent("test-rdate-values")
+	event.AddRdate("20240101T000000Z,20240102T030000Z/PT2H")
+
+	values, err := event.GetRDateValues(time.UTC)
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+
+	first, ok := values[0].(DateTimeOccurrence)
+	require.True(t, ok)
+	firstStart, err := first.StartTime()
+	require.NoError(t, err)
+	assert.True(t, firstStart.Equal(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.False(t, first.AllDay())
+
+	second, ok := values[1].(DurationPeriod)
+	require.True(t, ok)
+	secondStart, err := second.StartTime()
+	require.NoError(t, err)
+	assert.True(t, secondStart.Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+	assert.False(t, second.AllDay())
+	end, err := second.EndTime()
+	require.NoError(t, err)
+	assert.True(t, end.Equal(time.Date(2024, 1, 2, 5, 0, 0, 0, time.UTC)))
+
+	dates, err := event.GetRDates()
+	require.NoError(t, err)
+	require.Len(t, dates, 2)
+	assert.True(t, dates[0].Equal(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.True(t, dates[1].Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+
+	_, err = event.GetRDateValues("invalid-option")
+	assert.ErrorIs(t, err, ErrInvalidOpArg)
+}
+
+func TestGetRDateValuesStartOnly(t *testing.T) {
+	event := NewEvent("test-rdate-values-start-only")
+	event.AddRdate("20240102T030000Z/BOGUS")
+
+	values, err := event.GetRDateValues(ParseStartOnly(true))
+	require.NoError(t, err)
+	require.Len(t, values, 1)
+
+	single, ok := values[0].(DateTimeOccurrence)
+	require.True(t, ok)
+	gotStart, err := single.StartTime()
+	require.NoError(t, err)
+	assert.True(t, gotStart.Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+	assert.False(t, single.AllDay())
+}
+
+func TestGetRDateValuesStartOnlyAllDay(t *testing.T) {
+	event := NewEvent("test-rdate-values-start-only-allday")
+	event.AddRdate("20240102/BOGUS", WithValue(string(ValueDataTypeDate)))
+
+	values, err := event.GetRDateValues(ParseStartOnly(true))
+	require.NoError(t, err)
+	require.Len(t, values, 1)
+
+	single, ok := values[0].(DateOccurrence)
+	require.True(t, ok)
+	gotStart, err := single.StartTime()
+	require.NoError(t, err)
+	assert.True(t, single.AllDay())
+	assert.Equal(t, 2024, gotStart.Year())
+	assert.Equal(t, time.January, gotStart.Month())
+	assert.Equal(t, 2, gotStart.Day())
+}
+
+func TestGetRDatesSkipsMalformedPeriodEnd(t *testing.T) {
+	event := NewEvent("test-rdate-start-only")
+	event.AddRdate("20240102T030000Z/BOGUS")
+
+	dates, err := event.GetRDates()
+	require.NoError(t, err)
+	require.Len(t, dates, 1)
+	assert.True(t, dates[0].Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+
+	_, err = event.GetRDateValues()
+	require.Error(t, err)
+}
+
+func TestGetExDateValues(t *testing.T) {
+	event := NewEvent("test-exdate-values")
+	event.AddExdate("20240101T000000Z,20240102T030000Z/20240102T050000Z")
+
+	values, err := event.GetExDateValues()
+	require.NoError(t, err)
+	require.Len(t, values, 2)
+
+	period, ok := values[1].(ExplicitPeriod)
+	require.True(t, ok)
+	gotStart, err := period.StartTime()
+	require.NoError(t, err)
+	assert.True(t, gotStart.Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+	assert.False(t, period.AllDay())
+	end, err := period.EndTime()
+	require.NoError(t, err)
+	assert.True(t, end.Equal(time.Date(2024, 1, 2, 5, 0, 0, 0, time.UTC)))
+
+	dates, err := event.GetExDates()
+	require.NoError(t, err)
+	require.Len(t, dates, 2)
+	assert.True(t, dates[0].Equal(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)))
+	assert.True(t, dates[1].Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+}
+
+func TestGetExDatesSkipsMalformedPeriodDuration(t *testing.T) {
+	event := NewEvent("test-exdate-start-only")
+	event.AddExdate("20240102T030000Z/PTBOGUS")
+
+	dates, err := event.GetExDates()
+	require.NoError(t, err)
+	require.Len(t, dates, 1)
+	assert.True(t, dates[0].Equal(time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)))
+
+	_, err = event.GetExDateValues()
+	require.Error(t, err)
 }

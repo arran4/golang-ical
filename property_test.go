@@ -199,7 +199,7 @@ func TestParseDurations(t *testing.T) {
 			name:  "Valid duration with days, hours, and seconds",
 			value: "P15DT5H0M20S",
 			expected: []Duration{
-				{Positive: true, Duration: 5*time.Hour + 20*time.Second, Days: 15},
+				{Days: 15, Clock: 5*time.Hour + 20*time.Second},
 			},
 			hasError: false,
 		},
@@ -207,7 +207,7 @@ func TestParseDurations(t *testing.T) {
 			name:  "Valid duration with weeks",
 			value: "P7W",
 			expected: []Duration{
-				{Positive: true, Duration: 0, Days: 7 * 7}, // 7 weeks
+				{Days: 7 * 7, Clock: 0}, // 7 weeks
 			},
 			hasError: false,
 		},
@@ -215,7 +215,7 @@ func TestParseDurations(t *testing.T) {
 			name:  "Valid negative duration",
 			value: "-P1DT3H",
 			expected: []Duration{
-				{Positive: false, Duration: 3 * time.Hour, Days: 1},
+				{Days: -1, Clock: -3 * time.Hour},
 			},
 			hasError: false,
 		},
@@ -235,8 +235,8 @@ func TestParseDurations(t *testing.T) {
 			name:  "Multiple durations in comma-separated list",
 			value: "P1DT5H,P2DT3H",
 			expected: []Duration{
-				{Positive: true, Duration: 5 * time.Hour, Days: 1},
-				{Positive: true, Duration: 3 * time.Hour, Days: 2},
+				{Days: 1, Clock: 5 * time.Hour},
+				{Days: 2, Clock: 3 * time.Hour},
 			},
 			hasError: false,
 		},
