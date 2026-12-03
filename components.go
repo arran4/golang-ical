@@ -29,6 +29,10 @@ var (
 	_ Component = (*VJournal)(nil)
 )
 
+// ComponentBase provides common storage for properties and subcomponents.
+// It is embedded in the concrete component structs such as VEvent and VTodo.
+// Each component begins with a "BEGIN" content line and ends with "END" as
+// defined in RFC 5545 section 3.4.
 type ComponentBase struct {
 	Properties     []IANAProperty
 	Components     []Component
@@ -101,6 +105,8 @@ func (cb *ComponentBase) serializeThis(writer io.Writer, componentType Component
 	return err
 }
 
+// NewComponent initializes component storage with the supplied UID.
+// It does not add DTSTAMP or otherwise guarantee a valid RFC 5545 component.
 func NewComponent(uniqueId string) ComponentBase {
 	return ComponentBase{
 		Properties: []IANAProperty{
@@ -109,8 +115,8 @@ func NewComponent(uniqueId string) ComponentBase {
 	}
 }
 
-// GetProperty returns the first match for the particular property you're after. Please consider using:
-// ComponentProperty.Required to determine if GetProperty or GetProperties is more appropriate.
+// GetProperty returns the first exact token match, or nil. Use GetProperties
+// for repeated properties. ComponentProperty cardinality helpers are incomplete.
 func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAProperty {
 	for i := range cb.Properties {
 		if cb.Properties[i].IANAToken == string(componentProperty) {
@@ -120,8 +126,8 @@ func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAP
 	return nil
 }
 
-// GetProperties returns all matches for the particular property you're after. Please consider using:
-// ComponentProperty.Singular/ComponentProperty.Multiple to determine if GetProperty or GetProperties is more appropriate.
+// GetProperties returns all exact token matches in storage order.
+// ComponentProperty.Singular and Multiple describe a subset of RFC rules.
 func (cb *ComponentBase) GetProperties(componentProperty ComponentProperty) []*IANAProperty {
 	var result []*IANAProperty
 	for i := range cb.Properties {
@@ -226,11 +232,17 @@ func (cb *ComponentBase) RemovePropertyByFunc(removeProp ComponentProperty, remo
 	return removedProperties
 }
 
+// The following layout constants format DATE and DATE-TIME values according to
+// RFC 5545 section 3.3.
 const (
-	icalTimestampFormatUtc   = "20060102T150405Z"
+	// icalTimestampFormatUtc is the layout for DATE-TIME in UTC.
+	icalTimestampFormatUtc = "20060102T150405Z"
+	// icalTimestampFormatLocal is the layout for DATE-TIME without timezone.
 	icalTimestampFormatLocal = "20060102T150405"
-	icalDateFormatUtc        = "20060102Z"
-	icalDateFormatLocal      = "20060102"
+	// icalDateFormatUtc is the layout for DATE in UTC.
+	icalDateFormatUtc = "20060102Z"
+	// icalDateFormatLocal is the layout for DATE in local time.
+	icalDateFormatLocal = "20060102"
 )
 
 var timeStampVariations = regexp.MustCompile("^([0-9]{8})?([TZ])?([0-9]{6})?(Z)?$")
@@ -275,11 +287,9 @@ func (cb *ComponentBase) SetAllDayEndAt(t time.Time, params ...PropertyParameter
 	)
 }
 
-// SetDuration updates the duration of an event.
-// This function will set either the end or start time of an event depending what is already given.
-// The duration defines the length of a event relative to start or end time.
-//
-// Notice: It will not set the DURATION key of the ics - only DTSTART and DTEND will be affected.
+// SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
+// DTSTART using DTEND. It does not write DURATION. An error is returned when
+// neither boundary can be read. Use explicit properties for RFC 5545 DURATION.
 func (cb *ComponentBase) SetDuration(d time.Duration) error {
 	startProp := cb.GetProperty(ComponentPropertyDtStart)
 	if startProp != nil {
@@ -494,10 +504,15 @@ func (cb *ComponentBase) SetStatus(s ObjectStatus, params ...PropertyParameter) 
 	cb.SetProperty(ComponentPropertyStatus, string(s), params...)
 }
 
+// SetDescription updates the DESCRIPTION property on the component.
+// RFC 5545 section 3.8.1.5 explains this text supplies descriptive
+// information that calendar clients typically display to the user.
 func (cb *ComponentBase) SetDescription(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyDescription, s, params...)
 }
 
+// SetLocation stores the LOCATION property (RFC 5545 section 3.8.1.7)
+// describing where the event will take place.
 func (cb *ComponentBase) SetLocation(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyLocation, s, params...)
 }
@@ -518,6 +533,8 @@ func SetGeo[T GeoType](c SetPropertyOwner, lat T, lng T, params ...PropertyParam
 	c.SetProperty(ComponentPropertyGeo, fmt.Sprintf("%v;%v", lat, lng), params...)
 }
 
+// SetURL sets the URL property as defined in RFC 5545 section 3.8.4.6.
+// The URL points to additional information about the component.
 func (cb *ComponentBase) SetURL(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyUrl, s, params...)
 }
@@ -526,18 +543,24 @@ func hasMailtoPrefix(s string) bool {
 	return len(s) >= len("mailto:") && strings.EqualFold(s[:len("mailto:")], "mailto:")
 }
 
+// SetOrganizer sets the ORGANIZER property (RFC 5545 section 3.8.4.3)
+// to the specified calendar address. The address is prefixed with
+// "mailto:" if not already present.
 func (cb *ComponentBase) SetOrganizer(s string, params ...PropertyParameter) {
 	if !hasMailtoPrefix(s) {
 		s = "mailto:" + s
 	}
-
 	cb.SetProperty(ComponentPropertyOrganizer, s, params...)
 }
 
+// SetColor stores the COLOR property (RFC 7986 section 5.9). Use a CSS3
+// colour name for standard interoperability; the setter does not validate it.
 func (cb *ComponentBase) SetColor(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyColor, s, params...)
 }
 
+// SetClass sets the CLASS property controlling access to the
+// component as described in RFC 5545 section 3.8.1.3.
 func (cb *ComponentBase) SetClass(c Classification, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyClass, string(c), params...)
 }
@@ -550,48 +573,66 @@ func (cb *ComponentBase) setResources(r string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyResources, ToText(r), params...)
 }
 
+// AddAttendee appends an ATTENDEE property (RFC 5545 section 3.8.4.1)
+// identifying a participant of the event.
 func (cb *ComponentBase) AddAttendee(s string, params ...PropertyParameter) {
 	if !hasMailtoPrefix(s) {
 		s = "mailto:" + s
 	}
-
 	cb.AddProperty(ComponentPropertyAttendee, s, params...)
 }
 
+// AddExdate adds an EXDATE property (RFC 5545 section 3.8.5.1)
+// excluding the specified recurrence date.
 func (cb *ComponentBase) AddExdate(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyExdate, s, params...)
 }
 
+// AddExrule appends the deprecated EXRULE property. It remains for
+// backward compatibility with RFC 2445 calendars.
 func (cb *ComponentBase) AddExrule(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyExrule, s, params...)
 }
 
+// AddRdate appends an RDATE property containing an additional
+// recurrence date (RFC 5545 section 3.8.5.2).
 func (cb *ComponentBase) AddRdate(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyRdate, s, params...)
 }
 
+// AddRrule appends an RRULE property (RFC 5545 section 3.8.5.3)
+// defining the recurrence rule for the component.
 func (cb *ComponentBase) AddRrule(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyRrule, s, params...)
 }
 
+// AddAttachment appends an ATTACH property (RFC 5545 section 3.8.1.1).
+// Use AddAttachmentURL or AddAttachmentBinary for convenience.
 func (cb *ComponentBase) AddAttachment(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyAttach, s, params...)
 }
 
+// AddAttachmentURL is a helper that records an attachment by URL with
+// its associated MIME type.
 func (cb *ComponentBase) AddAttachmentURL(uri string, contentType string) {
 	cb.AddAttachment(uri, WithFmtType(contentType))
 }
 
+// AddAttachmentBinary attaches raw binary data to the component. The
+// data is base64 encoded and stored in an ATTACH property.
 func (cb *ComponentBase) AddAttachmentBinary(binary []byte, contentType string) {
 	cb.AddAttachment(base64.StdEncoding.EncodeToString(binary),
 		WithFmtType(contentType), WithEncoding("base64"), WithValue("binary"),
 	)
 }
 
+// AddComment appends a COMMENT property (RFC 5545 section 3.8.1.4).
 func (cb *ComponentBase) AddComment(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyComment, s, params...)
 }
 
+// AddCategory adds a single category, escaping any literal commas. CATEGORIES
+// may be repeated (RFC 5545 section 3.8.1.2).
 func (cb *ComponentBase) AddCategory(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyCategories, ToText(s), params...)
 }
@@ -708,7 +749,9 @@ func (event *VEvent) SetLastModifiedAt(t time.Time, props ...PropertyParameter) 
 	event.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), props...)
 }
 
-// SetGeo sets the geo property
+// SetGeo records the geographic position of the event. Latitude and longitude
+// may be provided as any numeric type. Values are formatted using fmt.Sprintf
+// and stored in the GEO property (RFC 5545 section 3.8.1.6).
 func (event *VEvent) SetGeo(lat interface{}, lng interface{}, params ...PropertyParameter) {
 	event.setGeo(lat, lng, params...)
 }
@@ -739,8 +782,11 @@ func (event *VEvent) GetAllDayEndAt() (time.Time, error) {
 
 type TimeTransparency string
 
+// TimeTransparency enumerates values for the TRANSP property (RFC 5545 section 3.8.2.7).
 const (
-	TransparencyOpaque      TimeTransparency = "OPAQUE" // default
+	// TransparencyOpaque marks busy time that blocks availability.
+	TransparencyOpaque TimeTransparency = "OPAQUE" // default
+	// TransparencyTransparent marks busy time that does not block availability.
 	TransparencyTransparent TimeTransparency = "TRANSPARENT"
 )
 
@@ -833,11 +879,8 @@ func (todo *VTodo) SetResources(r string, params ...PropertyParameter) {
 	todo.setResources(r, params...)
 }
 
-// SetDuration updates the duration of an event.
-// This function will set either the end or start time of an event depending what is already given.
-// The duration defines the length of a event relative to start or end time.
-//
-// Notice: It will not set the DURATION key of the ics - only DTSTART and DTEND will be affected.
+// SetDuration adjusts DUE from DTSTART, or DTSTART from DUE, on a VTODO.
+// It does not write DURATION and returns an error if neither boundary is usable.
 func (todo *VTodo) SetDuration(d time.Duration) error {
 	t, err := todo.GetStartAt()
 	if err == nil {
@@ -1057,7 +1100,8 @@ func (c *VAlarm) SerializeTo(w io.Writer, serialConfig *SerializationConfigurati
 }
 
 // NewAlarm creates a new VALARM component.
-// Note: The string parameter is unused as VALARM components do not have a UID property per RFC 5545.
+// The string parameter is unused. RFC 5545 did not define UID for VALARM;
+// RFC 9074 permits alarm UIDs, which this constructor does not set.
 func NewAlarm(_ string) *VAlarm {
 	e := &VAlarm{}
 	return e
@@ -1483,6 +1527,8 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			if co != nil {
 				cb.Components = append(cb.Components, co)
 			}
+		// Keep recognised properties separate from the fallback path so callers
+		// can opt into stricter handling without changing permissive parsing.
 		case string(ComponentPropertyUniqueId), string(ComponentPropertyDtstamp), string(ComponentPropertyOrganizer),
 			string(ComponentPropertyAttendee), string(ComponentPropertyAttach), string(ComponentPropertyDescription),
 			string(ComponentPropertyCategories), string(ComponentPropertyClass), string(ComponentPropertyColor),
@@ -1499,6 +1545,7 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			string(ComponentPropertyRequestStatus):
 			cb.Properties = append(cb.Properties, IANAProperty{*line})
 		default:
+			// Preserve unknown properties by default for compatibility.
 			cb.Properties = append(cb.Properties, IANAProperty{*line})
 		}
 	}
