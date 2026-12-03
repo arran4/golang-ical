@@ -1,5 +1,4 @@
 # golang-ical
-
 <p align="center">
   <img src="docs/icon.png" alt="golang-ical logo" width="160" />
 </p>
@@ -9,6 +8,65 @@ An ICS / ICal parser and serialiser for Golang.
 [![GoDoc](https://godoc.org/github.com/arran4/golang-ical?status.svg)](https://godoc.org/github.com/arran4/golang-ical)
 
 Because the other libraries didn't quite do what I needed.
+
+Optional packages: [Extensions](extensions/README.md) for vendor-specific properties and [Helpers](helpers/README.md) for application conveniences.
+
+## How to parse an iCalendar file
+
+```go
+f, err := os.Open("calendar.ics")
+if err != nil {
+    log.Fatal(err)
+}
+defer f.Close()
+cal, err := ics.ParseCalendar(f)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+## How to parse from a URL
+
+```go
+cal, err := ics.ParseCalendarFromUrl("https://example.com/calendar.ics")
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+## How to read event details
+
+```go
+f, err := os.Open("calendar.ics")
+if err != nil {
+    log.Fatal(err)
+}
+defer f.Close()
+cal, err := ics.ParseCalendar(f)
+if err != nil {
+    log.Fatal(err)
+}
+for _, evt := range cal.Events() {
+    sum := evt.GetProperty(ics.ComponentPropertySummary)
+    start, err := evt.GetStartAt()
+    if sum != nil && err == nil {
+        fmt.Printf("%s starts %s\n", sum.Value, start.Format(time.RFC3339))
+    }
+}
+```
+
+## How to create a simple event
+
+```go
+cal := ics.NewCalendar()
+cal.SetProductId("-//My App//EN")
+event := cal.AddEvent("1234@example.com")
+event.SetDtStampTime(time.Now())
+event.SetSummary("Dinner")
+event.SetStartAt(time.Date(2024, 6, 1, 19, 0, 0, 0, time.UTC))
+event.SetEndAt(time.Date(2024, 6, 1, 20, 0, 0, 0, time.UTC))
+fmt.Print(cal.Serialize(ics.WithNewLineWindows))
+```
 
 ## Parsing Calendars
 
@@ -73,44 +131,14 @@ Use `NewCalendarFor(service)` when you publish ICS from multiple applications/te
 
 ### Calendar colors
 
-The standard `COLOR` property ([RFC 7986 §5.9](https://www.rfc-editor.org/rfc/rfc7986#section-5.9)) uses CSS3 color names. Set it directly on a calendar or component:
+Set the standard `COLOR` property using a CSS3 color name ([RFC 7986 section 5.9](https://www.rfc-editor.org/rfc/rfc7986#section-5.9)):
 
 ```go
 cal.SetColor("cornflowerblue")
 event.SetColor("cornflowerblue")
 ```
 
-For vendor-specific hexadecimal calendar colors, use the Apple extension:
-
-```go
-import "github.com/arran4/golang-ical/extensions/xapple"
-
-// Inside your function:
-xapple.SetCalendarColor(cal, "#6495ed")
-```
-
-Both properties can coexist; setting one does not change the other. Raw string accessors preserve the supplied values. For optional conversion, [helpers/color](https://pkg.go.dev/github.com/arran4/golang-ical/helpers/color) provides hexadecimal formatting/parsing and exact name lookup without bundling a palette or introducing third-party dependencies.
-
-Applications that need named colors should use [golang.org/x/image/colornames](https://pkg.go.dev/golang.org/x/image/colornames), which supplies a lowercase name-to-`color.RGBA` map and individual named values. For example, inside a function returning an error:
-
-```go
-import (
-    icalcolor "github.com/arran4/golang-ical/helpers/color"
-    "github.com/arran4/golang-ical/extensions/xapple"
-    "golang.org/x/image/colornames"
-)
-
-// Inside your function:
-if name, ok := icalcolor.ExactName(colornames.Cornflowerblue, colornames.Map); ok {
-    cal.SetColor(name)
-}
-if err := xapple.SetCalendarColorFromColor(cal, colornames.Cornflowerblue); err != nil {
-    return err
-}
-c, ok := icalcolor.LookupName(cal.GetColorAsString(), colornames.Map)
-```
-
-The application supplies its own palette; there is no x/image dependency in golang-ical. Exact lookup does not approximate colors and chooses the lexicographically first name for equivalent values. For arbitrary colors with no exact name, choose a suitable fallback explicitly or use the Apple hexadecimal property. The hexadecimal helpers support six-digit RGB and eight-digit RGBA (alpha last), converting Go colors to 8-bit non-premultiplied channels. The string setter remains available for other vendor-specific values.
+For vendor-specific calendar colors and optional Go color conversion, see [Extensions](extensions/README.md) and [Helpers](helpers/README.md).
 
 ### Adding Reminders (VALARM)
 
@@ -118,24 +146,25 @@ To attach a reminder/alarm to an event, create a `VALARM` component and add it t
 
 ```golang
 event := cal.AddEvent("event-uid@domain")
+event.SetDtStampTime(time.Now())
 event.SetSummary("Team meeting")
 event.SetStartAt(time.Now())
 event.SetEndAt(time.Now().Add(time.Hour))
 
-alarm := ics.NewAlarm("") // the string arg is unused for VALARM (no UID property per RFC 5545)
+alarm := ics.NewAlarm("") // the string arg is unused; RFC 9074 permits optional alarm UIDs
 alarm.SetAction(ics.ActionDisplay)
 alarm.SetTrigger("-PT15M") // fires 15 minutes before DTSTART
 alarm.SetDescription("Team meeting starting soon")
 event.AddVAlarm(alarm)
 ```
 
-**Note on `DISPLAY` alarms:** per RFC 5545 §3.6.6, a `DISPLAY` alarm's required properties are `ACTION`, `DESCRIPTION`, and `TRIGGER` — not `SUMMARY`. `SUMMARY` only applies to `EMAIL`-action alarms, where it's used as the message subject. Most calendar clients (Google Calendar, Apple Calendar, Outlook) read `DESCRIPTION` to render the alarm's message text, so make sure to call `SetDescription(...)` — calling only `SetSummary(...)` will produce a valid but silent reminder in many clients.
+**Note on `DISPLAY` alarms:** per RFC 5545 §3.6.6, a `DISPLAY` alarm's required properties are `ACTION`, `DESCRIPTION`, and `TRIGGER` — not `SUMMARY`. `SUMMARY` only applies to `EMAIL`-action alarms, where it's used as the message subject. Most calendar clients (Google Calendar, Apple Calendar, Outlook) read `DESCRIPTION` to render the alarm's message text, so make sure to call `SetDescription(...)` — calling only `SetSummary(...)` omits a required property and produces an invalid DISPLAY alarm.
 
 `TRIGGER` takes an ISO-8601 duration relative to the event's start; a negative duration fires before the start (e.g. `-PT15M` = 15 minutes before, `-PT2H` = 2 hours before).
 
 ### Important Note on Line Endings (RFC 5545 Compliance)
 
-By default, `.Serialize()` uses Unix-style line endings (`LF`). To strictly comply with the iCalendar specification (**RFC 5545**), which requires Windows-style line endings (`CRLF`) for broad compatibility with email and calendar clients like Outlook and Apple Calendar, pass the explicit formatting option:
+By default, `.Serialize()` uses platform-specific line endings (LF on Unix, CRLF on Windows). To strictly comply with the iCalendar specification (**RFC 5545**), which requires Windows-style line endings (`CRLF`) for broad compatibility with email and calendar clients like Outlook and Apple Calendar, pass the explicit formatting option:
 
 ```golang
 return cal.Serialize(ics.WithNewLineWindows)
@@ -143,7 +172,7 @@ return cal.Serialize(ics.WithNewLineWindows)
 
 ## Parsing malformed properties (strict/skip/recover)
 
-By default, parsing is strict and returns an error for malformed content lines.
+The default parser returns errors for many malformed content lines. It does not perform complete RFC semantic validation.
 
 ```golang
 cal, err := ics.ParseCalendar(reader)
@@ -315,6 +344,85 @@ These appear as separate VEVENTs with the same UID but a `RECURRENCE-ID` propert
   // override represents a cancellation).
 ```
 
-## Notice
+## How to add attendees and attachments
 
-Looking for a co-maintainer.
+```go
+event.SetOrganizer("organizer@example.com")
+event.AddAttendee("guest@example.com",
+    ics.CalendarUserTypeIndividual,
+    ics.ParticipationStatusAccepted,
+    ics.ParticipationRoleReqParticipant,
+)
+event.AddAttachmentURL("https://example.com/menu.pdf", "application/pdf")
+```
+
+## How to create a recurring event
+
+```go
+e := cal.AddEvent("weekly-meeting@example.com")
+e.SetDtStampTime(time.Now())
+e.SetSummary("Weekly Meeting")
+e.SetStartAt(time.Date(2024, 6, 3, 9, 0, 0, 0, time.UTC))
+e.SetEndAt(time.Date(2024, 6, 3, 10, 0, 0, 0, time.UTC))
+e.AddRrule("FREQ=WEEKLY;BYDAY=MO")
+e.AddExdate("20240701T090000Z")
+```
+## How to create a to-do item
+
+```go
+cal := ics.NewCalendar()
+cal.SetProductId("-//My App//EN")
+
+todo := cal.AddTodo("finish-report@example.com")
+todo.SetDtStampTime(time.Now())
+todo.SetSummary("Finish quarterly report")
+todo.SetDueAt(time.Date(2024, 6, 5, 17, 0, 0, 0, time.UTC))
+todo.SetPercentComplete(50)
+todo.SetPriority(1)
+fmt.Print(cal.Serialize(ics.WithNewLineWindows))
+```
+
+## How to add an alarm to an event
+
+```go
+e := cal.AddEvent("dentist@example.com")
+e.SetDtStampTime(time.Now())
+e.SetSummary("Dentist Appointment")
+e.SetStartAt(time.Date(2024, 6, 10, 15, 30, 0, 0, time.UTC))
+e.SetEndAt(time.Date(2024, 6, 10, 16, 0, 0, 0, time.UTC))
+
+alarm := e.AddAlarm()
+alarm.SetAction(ics.ActionDisplay)
+alarm.SetDescription("Time for your appointment")
+alarm.SetTrigger("-PT15M")
+```
+
+## How to specify timezone information
+
+This example models New York's US daylight-saving rules from 2007 for a 2024 event. For other dates or regions, obtain appropriate timezone observances from a timezone database. Use local DATE-TIME values with TZID; the time setters convert to UTC.
+
+```go
+tz := cal.AddTimezone("America/New_York")
+std := tz.AddStandard()
+std.SetProperty(ics.ComponentProperty(ics.PropertyTzoffsetfrom), "-0400")
+std.SetProperty(ics.ComponentProperty(ics.PropertyTzoffsetto), "-0500")
+std.SetProperty(ics.ComponentPropertyDtStart, "20071104T020000")
+std.AddRrule("FREQ=YEARLY;BYMONTH=11;BYDAY=1SU")
+
+dst := &ics.Daylight{}
+dst.SetProperty(ics.ComponentProperty(ics.PropertyTzoffsetfrom), "-0500")
+dst.SetProperty(ics.ComponentProperty(ics.PropertyTzoffsetto), "-0400")
+dst.SetProperty(ics.ComponentPropertyDtStart, "20070311T020000")
+dst.AddRrule("FREQ=YEARLY;BYMONTH=3;BYDAY=2SU")
+tz.Components = append(tz.Components, dst)
+
+e := cal.AddEvent("meeting@example.com")
+e.SetDtStampTime(time.Now())
+e.SetSummary("Morning meeting")
+e.SetProperty(ics.ComponentPropertyDtStart, "20240611T090000", ics.WithTZID("America/New_York"))
+e.SetProperty(ics.ComponentPropertyDtEnd, "20240611T100000", ics.WithTZID("America/New_York"))
+```
+
+## Example programs
+
+More complete programs can be found in the `examples` directory.
