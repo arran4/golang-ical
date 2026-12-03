@@ -1446,6 +1446,7 @@ type Calendar struct {
 	unknownComponentHandler         UnknownComponentHandler
 	propertyParser                  PropertyParser
 	timezoneMapper                  TimezoneMapper
+	fallbackLocation                *time.Location
 }
 
 // NewCalendar returns a basic Calendar using a default product identifier.
@@ -1704,8 +1705,35 @@ func (cal *Calendar) SetTimezoneId(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyTimezoneId, s, params...)
 }
 
+// SetFallbackLocation sets the calendar-scoped fallback *time.Location used to
+// interpret floating DATE-TIME and civil DATE values on the calendar's
+// components when no explicit UTC or TZID timezone is present.
+func (cal *Calendar) SetFallbackLocation(loc *time.Location) error {
+	if loc == nil {
+		return fmt.Errorf("%w: nil *time.Location", ErrInvalidOpArg)
+	}
+	cal.fallbackLocation = loc
+	for _, c := range cal.Components {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(loc)
+			}
+		}
+	}
+	return nil
+}
+
+// GetFallbackLocation returns the calendar's configured fallback location, or nil
+// when the historical time.Local default is active.
+func (cal *Calendar) GetFallbackLocation() *time.Location {
+	if cal == nil {
+		return nil
+	}
+	return cal.fallbackLocation
+}
+
 func (cal *Calendar) componentParseOptions() []any {
-	opts := make([]any, 0, 4)
+	opts := make([]any, 0, 5)
 	if cal.propertyParser != nil {
 		opts = append(opts, cal.propertyParser)
 	}
@@ -1718,6 +1746,9 @@ func (cal *Calendar) componentParseOptions() []any {
 	if cal.timezoneMapper != nil {
 		opts = append(opts, cal.timezoneMapper)
 	}
+	if cal.fallbackLocation != nil {
+		opts = append(opts, cal.fallbackLocation)
+	}
 	return opts
 }
 
@@ -1729,6 +1760,13 @@ func (cal *Calendar) addComponent(c Component) {
 		if setter, ok := c.(timezoneMapperSetter); ok {
 			if getter, ok := c.(timezoneMapperGetter); !ok || getter.getTimezoneMapper() == nil {
 				setter.setTimezoneMapper(cal.timezoneMapper)
+			}
+		}
+	}
+	if cal.fallbackLocation != nil {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(cal.fallbackLocation)
 			}
 		}
 	}
@@ -2036,6 +2074,12 @@ func ParseCalendarFromUrl(url string, opts ...any) (*Calendar, error) {
 			parseOpts = append(parseOpts, opt)
 		case func(*CalendarStream, *BaseProperty, ...any) (Component, error):
 			parseOpts = append(parseOpts, opt)
+		case *time.Location:
+			parseOpts = append(parseOpts, opt)
+		case time.Location:
+			parseOpts = append(parseOpts, opt)
+		case FallbackLocationOption:
+			parseOpts = append(parseOpts, opt)
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
@@ -2197,6 +2241,19 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			c.timezoneMapper = opt
 		case func(string) *time.Location:
 			c.timezoneMapper = TimezoneMapper(opt)
+		case FallbackLocationOption:
+			if opt.location == nil {
+				return nil, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			c.fallbackLocation = opt.location
+		case *time.Location:
+			if opt == nil {
+				return nil, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			c.fallbackLocation = opt
+		case time.Location:
+			loc := opt
+			c.fallbackLocation = &loc
 		case PropertyParser:
 			if opt != nil {
 				c.propertyParser = opt

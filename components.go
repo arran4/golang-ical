@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -35,9 +34,10 @@ var (
 // Each component begins with a "BEGIN" content line and ends with "END" as
 // defined in RFC 5545 section 3.4.
 type ComponentBase struct {
-	Properties     []IANAProperty
-	Components     []Component
-	timezoneMapper TimezoneMapper
+	Properties       []IANAProperty
+	Components       []Component
+	timezoneMapper   TimezoneMapper
+	fallbackLocation *time.Location
 }
 
 func (cb *ComponentBase) UnknownPropertiesIANAProperties() []IANAProperty {
@@ -56,6 +56,14 @@ type timezoneMapperGetter interface {
 	getTimezoneMapper() TimezoneMapper
 }
 
+type fallbackLocationSetter interface {
+	setFallbackLocation(*time.Location)
+}
+
+type fallbackLocationGetter interface {
+	getFallbackLocation() *time.Location
+}
+
 func (cb *ComponentBase) setTimezoneMapper(mapper TimezoneMapper) {
 	cb.timezoneMapper = mapper
 	if mapper == nil {
@@ -72,6 +80,44 @@ func (cb *ComponentBase) getTimezoneMapper() TimezoneMapper {
 	return cb.timezoneMapper
 }
 
+func (cb *ComponentBase) setFallbackLocation(loc *time.Location) {
+	cb.fallbackLocation = loc
+	if loc == nil {
+		return
+	}
+	for _, child := range cb.Components {
+		if setter, ok := child.(fallbackLocationSetter); ok {
+			if getter, ok := child.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(loc)
+			}
+		}
+	}
+}
+
+func (cb *ComponentBase) getFallbackLocation() *time.Location {
+	return cb.fallbackLocation
+}
+
+// SetFallbackLocation sets the component-scoped fallback *time.Location for
+// interpreting floating DATE-TIME and civil DATE properties on this component
+// and child components that do not specify their own fallback.
+func (cb *ComponentBase) SetFallbackLocation(loc *time.Location) error {
+	if loc == nil {
+		return fmt.Errorf("%w: nil *time.Location", ErrInvalidOpArg)
+	}
+	cb.setFallbackLocation(loc)
+	return nil
+}
+
+// GetFallbackLocation returns the component's configured fallback location, or
+// nil when inherited/default behavior is active.
+func (cb *ComponentBase) GetFallbackLocation() *time.Location {
+	if cb == nil {
+		return nil
+	}
+	return cb.fallbackLocation
+}
+
 func (cb *ComponentBase) addComponent(c Component) {
 	if c == nil {
 		return
@@ -80,6 +126,13 @@ func (cb *ComponentBase) addComponent(c Component) {
 		if setter, ok := c.(timezoneMapperSetter); ok {
 			if getter, ok := c.(timezoneMapperGetter); !ok || getter.getTimezoneMapper() == nil {
 				setter.setTimezoneMapper(cb.timezoneMapper)
+			}
+		}
+	}
+	if cb.fallbackLocation != nil {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(cb.fallbackLocation)
 			}
 		}
 	}
@@ -419,6 +472,105 @@ func (cb *ComponentBase) SetAllDayEndAt(t time.Time, params ...PropertyParameter
 	)
 }
 
+// SetStartAtInLocation formats t in loc and writes DTSTART with a TZID parameter
+// when loc is non-nil and not UTC (or writes UTC when loc is UTC). If loc is nil,
+// it falls back to t.Location() (or UTC if nil).
+func (cb *ComponentBase) SetStartAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	cb.setTimestampInLocation(ComponentPropertyDtStart, t, loc, params...)
+}
+
+// SetEndAtInLocation formats t in loc and writes DTEND with a TZID parameter
+// when loc is non-nil and not UTC (or writes UTC when loc is UTC).
+func (cb *ComponentBase) SetEndAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	cb.setTimestampInLocation(ComponentPropertyDtEnd, t, loc, params...)
+}
+
+// SetStartAtFloating formats t as a floating DATE-TIME (YYYYMMDDTHHMMSS without
+// Z or TZID).
+func (cb *ComponentBase) SetStartAtFloating(t time.Time, params ...PropertyParameter) {
+	cb.SetProperty(ComponentPropertyDtStart, t.Format(icalTimestampFormatLocal), params...)
+}
+
+// SetEndAtFloating formats t as a floating DATE-TIME (YYYYMMDDTHHMMSS without
+// Z or TZID).
+func (cb *ComponentBase) SetEndAtFloating(t time.Time, params ...PropertyParameter) {
+	cb.SetProperty(ComponentPropertyDtEnd, t.Format(icalTimestampFormatLocal), params...)
+}
+
+func (cb *ComponentBase) setTimestampInLocation(prop ComponentProperty, t time.Time, loc *time.Location, params ...PropertyParameter) {
+	if loc == nil {
+		loc = t.Location()
+	}
+	if loc == nil || loc == time.UTC {
+		cb.SetProperty(prop, t.UTC().Format(icalTimestampFormatUtc), params...)
+		return
+	}
+	localT := t.In(loc)
+	allParams := make([]PropertyParameter, 0, len(params)+1)
+	allParams = append(allParams, params...)
+	allParams = append(allParams, WithTZID(loc.String()))
+	cb.SetProperty(prop, localT.Format(icalTimestampFormatLocal), allParams...)
+}
+
+// SetTemporalProperty serializes val to prop using canonical RFC 5545 formatting
+// (including VALUE=DATE for CivilDate and TZID for ZonedDateTime).
+func (cb *ComponentBase) SetTemporalProperty(prop ComponentProperty, val TemporalValue, params ...PropertyParameter) error {
+	if val == nil {
+		return fmt.Errorf("%w: nil TemporalValue", ErrInvalidOpArg)
+	}
+	allParams := make([]PropertyParameter, 0, len(params)+1)
+	allParams = append(allParams, params...)
+	switch v := val.(type) {
+	case CivilDate:
+		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
+		cb.SetProperty(prop, v.String(), allParams...)
+	case *CivilDate:
+		if v == nil {
+			return fmt.Errorf("%w: nil CivilDate", ErrInvalidOpArg)
+		}
+		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
+		cb.SetProperty(prop, v.String(), allParams...)
+	case FloatingDateTime:
+		cb.SetProperty(prop, v.String(), allParams...)
+	case *FloatingDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil FloatingDateTime", ErrInvalidOpArg)
+		}
+		cb.SetProperty(prop, v.String(), allParams...)
+	case UTCDateTime:
+		cb.SetProperty(prop, v.String(), allParams...)
+	case *UTCDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil UTCDateTime", ErrInvalidOpArg)
+		}
+		cb.SetProperty(prop, v.String(), allParams...)
+	case ZonedDateTime:
+		tzid := v.TZID
+		if tzid == "" && v.Location != nil {
+			tzid = v.Location.String()
+		}
+		if tzid != "" {
+			allParams = append(allParams, WithTZID(tzid))
+		}
+		cb.SetProperty(prop, v.String(), allParams...)
+	case *ZonedDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil ZonedDateTime", ErrInvalidOpArg)
+		}
+		tzid := v.TZID
+		if tzid == "" && v.Location != nil {
+			tzid = v.Location.String()
+		}
+		if tzid != "" {
+			allParams = append(allParams, WithTZID(tzid))
+		}
+		cb.SetProperty(prop, v.String(), allParams...)
+	default:
+		cb.SetProperty(prop, val.String(), allParams...)
+	}
+	return nil
+}
+
 // SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
 // DTSTART using DTEND. It does not write DURATION. An error is returned when
 // neither boundary can be read. Use explicit properties for RFC 5545 DURATION.
@@ -452,131 +604,103 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 	return errors.New("start or end not yet defined")
 }
 
-// GetEndAt gets the date and time that the component finishes at, must not be an all day event.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetEndAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (cb *ComponentBase) GetEndAt(ops ...any) (time.Time, error) {
+func (cb *ComponentBase) temporalOptions(ops ...any) []any {
+	out := make([]any, 0, len(ops)+2)
+	if cb.fallbackLocation != nil {
+		out = append(out, inheritedFallbackLocation{location: cb.fallbackLocation})
+	}
+	if cb.timezoneMapper != nil {
+		out = append(out, inheritedTimezoneMapper{mapper: cb.timezoneMapper})
+	}
+	out = append(out, ops...)
+	return out
+}
+
+// GetEndAt gets the date and time that the component finishes at.
+// By default floating DATE-TIME and DATE values use the component/calendar
+// fallback location or time.Local; explicit UTC and TZID values retain their
+// timezone. Use GetEndAtWithOptions to override fallback or mapping per call.
+func (cb *ComponentBase) GetEndAt() (time.Time, error) {
+	return cb.GetEndAtWithOptions()
+}
+
+// GetEndAtWithOptions parses DTEND with optional per-call *time.Location,
+// FallbackLocationOption, TimezoneMapper, StrictTemporalOption, or
+// TimeValueParser arguments.
+func (cb *ComponentBase) GetEndAtWithOptions(ops ...any) (time.Time, error) {
 	return cb.getTimeProp(ComponentPropertyDtEnd, false, ops...)
 }
 
 // getTimeProp extracts a date and (optionally if not expectAllDay) time from the specified property.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, getTimeProp(..., time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
 func (cb *ComponentBase) getTimeProp(componentProperty ComponentProperty, expectAllDay bool, ops ...any) (time.Time, error) {
-	fallBackTimezone := time.Local
-	for opi, op := range ops {
-		switch op := op.(type) {
-		case time.Location:
-			fallBackTimezone = &op
-		case *time.Location:
-			fallBackTimezone = op
-		default:
-			return time.Time{}, fmt.Errorf("%w: option %d: %s", ErrorUnsupportedOptionalArgument, opi, reflect.TypeOf(op))
-		}
+	merged := cb.temporalOptions(ops...)
+	if _, err := parseTemporalOptions(merged...); err != nil {
+		return time.Time{}, err
 	}
 	timeProp := cb.GetProperty(componentProperty)
 	if timeProp == nil {
 		return time.Time{}, fmt.Errorf("%w: %s", ErrPropertyNotFound, componentProperty)
 	}
-
-	if cb.timezoneMapper != nil {
-		return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, fallBackTimezone, cb.timezoneMapper)
-	}
-	return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, fallBackTimezone)
+	return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, merged...)
 }
 
-// parseTimeValue parses a single iCal time value string with the given parameters.
-// This is the core time parsing logic shared by getTimeProp and multi-value time getters.
-func parseTimeValue(timeVal string, params map[string][]string, expectAllDay bool, fallBackTimezone *time.Location, ops ...any) (time.Time, error) {
-	matched := timeStampVariations.FindStringSubmatch(timeVal)
-	if matched == nil {
-		return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueNotMatched, timeVal)
+// GetTemporalProperty interprets prop as a typed TemporalValue (CivilDate,
+// FloatingDateTime, UTCDateTime, or ZonedDateTime) without mutating the
+// stored property.
+func (cb *ComponentBase) GetTemporalProperty(prop ComponentProperty, ops ...any) (TemporalValue, error) {
+	merged := cb.temporalOptions(ops...)
+	if _, err := parseTemporalOptions(merged...); err != nil {
+		return nil, err
 	}
-	tOrZGrp := matched[2]
-	zGrp := matched[4]
-	grp1len := len(matched[1])
-	grp3len := len(matched[3])
-
-	tzId, tzIdOk, tzLookupErr := lookupParameterValues(params, ParameterTzid, AmbiguityPreferCanonical, nil)
-	if tzLookupErr != nil {
-		return time.Time{}, ErrExpectedOneTZID
+	p := cb.GetProperty(prop)
+	if p == nil {
+		return nil, fmt.Errorf("%w: %s", ErrPropertyNotFound, prop)
 	}
-	var propLoc *time.Location
-	if tzIdOk {
-		if len(tzId) != 1 {
-			return time.Time{}, ErrExpectedOneTZID
-		}
-		var tzErr error
-		propLoc, tzErr = resolveTimezone(tzId[0], ops...)
-		if tzErr != nil {
-			return time.Time{}, tzErr
-		}
-	}
-	dateStr := matched[1]
-
-	if expectAllDay {
-		if grp1len > 0 {
-			if tOrZGrp == "Z" || zGrp == "Z" {
-				return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
-			} else {
-				if propLoc == nil {
-					return time.ParseInLocation(icalDateFormatLocal, dateStr, fallBackTimezone)
-				} else {
-					return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
-				}
-			}
-		}
-
-		return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButUnsupportedAllDayTimeStamp, timeVal)
-	}
-
-	switch {
-	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "Z":
-		return time.ParseInLocation(icalTimestampFormatUtc, timeVal, time.UTC)
-	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "":
-		if propLoc == nil {
-			return time.ParseInLocation(icalTimestampFormatLocal, timeVal, fallBackTimezone)
-		} else {
-			return time.ParseInLocation(icalTimestampFormatLocal, timeVal, propLoc)
-		}
-	case grp1len > 0 && grp3len == 0 && tOrZGrp == "Z" && zGrp == "":
-		return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
-	case grp1len > 0 && grp3len == 0 && tOrZGrp == "" && zGrp == "":
-		if propLoc == nil {
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, fallBackTimezone)
-		} else {
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
-		}
-	}
-
-	return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButNotSupported, timeVal)
+	return ParseTemporalValue(&p.BaseProperty, merged...)
 }
 
-// GetStartAt Gets the time an event starts at, must not be an all day event
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetStartAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (cb *ComponentBase) GetStartAt(ops ...any) (time.Time, error) {
+// GetStartAt returns DTSTART as a time.Time. Floating DATE-TIME and DATE values
+// use the component/calendar fallback location or time.Local by default.
+func (cb *ComponentBase) GetStartAt() (time.Time, error) {
+	return cb.GetStartAtWithOptions()
+}
+
+// GetStartAtWithOptions parses DTSTART with optional per-call *time.Location,
+// FallbackLocationOption, TimezoneMapper, StrictTemporalOption, or
+// TimeValueParser arguments.
+func (cb *ComponentBase) GetStartAtWithOptions(ops ...any) (time.Time, error) {
 	return cb.getTimeProp(ComponentPropertyDtStart, false, ops...)
 }
 
-// GetAllDayStartAt gets the start date (in time.Time) of an all day event. Must not have a "time" associated with it.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetAllDayStartAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (cb *ComponentBase) GetAllDayStartAt(ops ...any) (time.Time, error) {
+// GetAllDayStartAt returns the start date of DTSTART as a time.Time.
+func (cb *ComponentBase) GetAllDayStartAt() (time.Time, error) {
+	return cb.GetAllDayStartAtWithOptions()
+}
+
+// GetAllDayStartAtWithOptions parses an all-day DTSTART with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetAllDayStartAtWithOptions(ops ...any) (time.Time, error) {
 	return cb.getTimeProp(ComponentPropertyDtStart, true, ops...)
 }
 
-// GetLastModifiedAt parses and returns the last modified date and time in time.Time format.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetLastModifiedAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (cb *ComponentBase) GetLastModifiedAt(ops ...any) (time.Time, error) {
+// GetLastModifiedAt parses and returns LAST-MODIFIED as a time.Time.
+func (cb *ComponentBase) GetLastModifiedAt() (time.Time, error) {
+	return cb.GetLastModifiedAtWithOptions()
+}
+
+// GetLastModifiedAtWithOptions parses LAST-MODIFIED with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetLastModifiedAtWithOptions(ops ...any) (time.Time, error) {
 	return cb.getTimeProp(ComponentPropertyLastModified, false, ops...)
 }
 
-// GetDtStampTime gets the Dtstamp time date in time.Time format for a property
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetDtStampTime(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (cb *ComponentBase) GetDtStampTime(ops ...any) (time.Time, error) {
+// GetDtStampTime parses and returns DTSTAMP as a time.Time.
+func (cb *ComponentBase) GetDtStampTime() (time.Time, error) {
+	return cb.GetDtStampTimeWithOptions()
+}
+
+// GetDtStampTimeWithOptions parses DTSTAMP with optional per-call temporal arguments.
+func (cb *ComponentBase) GetDtStampTimeWithOptions(ops ...any) (time.Time, error) {
 	return cb.getTimeProp(ComponentPropertyDtstamp, false, ops...)
 }
 
@@ -609,21 +733,43 @@ func (cb *ComponentBase) getRecurrenceRules(prop ComponentProperty) ([]*Recurren
 // GetRDates returns all RDATE times, handling both comma-separated values
 // within a single property and multiple RDATE properties.
 func (cb *ComponentBase) GetRDates() ([]time.Time, error) {
-	return cb.getMultiTimeProp(ComponentPropertyRdate)
+	return cb.GetRDatesWithOptions()
+}
+
+// GetRDatesWithOptions parses all RDATE times with optional per-call temporal
+// arguments.
+func (cb *ComponentBase) GetRDatesWithOptions(ops ...any) ([]time.Time, error) {
+	return cb.getMultiTimeProp(ComponentPropertyRdate, ops...)
 }
 
 // GetExDates returns all EXDATE times, handling both comma-separated values
 // within a single property and multiple EXDATE properties.
 func (cb *ComponentBase) GetExDates() ([]time.Time, error) {
-	return cb.getMultiTimeProp(ComponentPropertyExdate)
+	return cb.GetExDatesWithOptions()
+}
+
+// GetExDatesWithOptions parses all EXDATE times with optional per-call temporal
+// arguments.
+func (cb *ComponentBase) GetExDatesWithOptions(ops ...any) ([]time.Time, error) {
+	return cb.getMultiTimeProp(ComponentPropertyExdate, ops...)
 }
 
 // GetRecurrenceID returns the RECURRENCE-ID property as a time.Time.
 func (cb *ComponentBase) GetRecurrenceID() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyRecurrenceId, false)
+	return cb.GetRecurrenceIDWithOptions()
 }
 
-func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty) ([]time.Time, error) {
+// GetRecurrenceIDWithOptions parses RECURRENCE-ID with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetRecurrenceIDWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyRecurrenceId, false, ops...)
+}
+
+func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([]time.Time, error) {
+	merged := cb.temporalOptions(ops...)
+	if _, err := parseTemporalOptions(merged...); err != nil {
+		return nil, err
+	}
 	props := cb.GetProperties(prop)
 	if len(props) == 0 {
 		return nil, nil
@@ -638,11 +784,7 @@ func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty) ([]time.Time, 
 			if v == "" {
 				continue
 			}
-			var ops []any
-			if cb.timezoneMapper != nil {
-				ops = append(ops, cb.timezoneMapper)
-			}
-			t, err := parseTimeValue(v, p.ICalParameters, isDateOnly, time.Local, ops...)
+			t, err := parseTimeValue(v, p.ICalParameters, isDateOnly, merged...)
 			if err != nil {
 				return nil, fmt.Errorf("parsing %s value %q: %w", prop, v, err)
 			}
@@ -847,15 +989,23 @@ func (cb *ComponentBase) Id() string {
 
 func (cb *ComponentBase) addAlarm() *VAlarm {
 	a := &VAlarm{
-		ComponentBase: ComponentBase{timezoneMapper: cb.timezoneMapper},
+		ComponentBase: ComponentBase{
+			timezoneMapper:   cb.timezoneMapper,
+			fallbackLocation: cb.fallbackLocation,
+		},
 	}
 	cb.Components = append(cb.Components, a)
 	return a
 }
 
 func (cb *ComponentBase) addVAlarm(a *VAlarm) {
-	if a != nil && cb.timezoneMapper != nil {
-		a.setTimezoneMapper(cb.timezoneMapper)
+	if a != nil {
+		if cb.timezoneMapper != nil && a.getTimezoneMapper() == nil {
+			a.setTimezoneMapper(cb.timezoneMapper)
+		}
+		if cb.fallbackLocation != nil && a.getFallbackLocation() == nil {
+			a.setFallbackLocation(cb.fallbackLocation)
+		}
 	}
 	cb.Components = append(cb.Components, a)
 }
@@ -932,11 +1082,21 @@ func (event *VEvent) Alarms() []*VAlarm {
 	return event.alarms()
 }
 
-// GetAllDayEndAt gets the end date (in time.Time) of an all day event. Must not have a "time" associated with it.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetAllDayEndAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (event *VEvent) GetAllDayEndAt(ops ...any) (time.Time, error) {
+// GetAllDayEndAt gets the end date (in time.Time) of an all-day event.
+func (event *VEvent) GetAllDayEndAt() (time.Time, error) {
+	return event.GetAllDayEndAtWithOptions()
+}
+
+// GetAllDayEndAtWithOptions parses an all-day DTEND with optional per-call
+// temporal arguments.
+func (event *VEvent) GetAllDayEndAtWithOptions(ops ...any) (time.Time, error) {
 	return event.getTimeProp(ComponentPropertyDtEnd, true, ops...)
+}
+
+// GetAllDayDueAt is retained for backward compatibility with earlier releases.
+// New code should use VTodo.GetAllDayDueAt.
+func (event *VEvent) GetAllDayDueAt() (time.Time, error) {
+	return event.getTimeProp(ComponentPropertyDue, true)
 }
 
 type TimeTransparency string
@@ -1067,17 +1227,35 @@ func (todo *VTodo) Alarms() []*VAlarm {
 	return todo.alarms()
 }
 
-// GetDueAt parses and returns the date and time of a due date for a todo
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetDueAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (todo *VTodo) GetDueAt(ops ...any) (time.Time, error) {
+// SetDueAtInLocation formats t in loc and writes DUE with a TZID parameter
+// when loc is non-nil and not UTC (or UTC otherwise).
+func (todo *VTodo) SetDueAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	todo.setTimestampInLocation(ComponentPropertyDue, t, loc, params...)
+}
+
+// SetDueAtFloating formats t as a floating DATE-TIME DUE value without Z or TZID.
+func (todo *VTodo) SetDueAtFloating(t time.Time, params ...PropertyParameter) {
+	todo.SetProperty(ComponentPropertyDue, t.Format(icalTimestampFormatLocal), params...)
+}
+
+// GetDueAt parses and returns the DUE date/time as a time.Time.
+func (todo *VTodo) GetDueAt() (time.Time, error) {
+	return todo.GetDueAtWithOptions()
+}
+
+// GetDueAtWithOptions parses DUE with optional per-call temporal arguments.
+func (todo *VTodo) GetDueAtWithOptions(ops ...any) (time.Time, error) {
 	return todo.getTimeProp(ComponentPropertyDue, false, ops...)
 }
 
-// GetAllDayDueAt gets the due date (in time.Time) of an vtodo. Must not have a "time" associated with it.
-// Warning: by default uses "Local" timezone -- To overwrite it, supply the desired timezone as one of the optional arguments. Ie, GetAllDayDueAt(time.UTC)
-// If you have a property that specifies a timezone then that is used instead.
-func (todo *VTodo) GetAllDayDueAt(ops ...any) (time.Time, error) {
+// GetAllDayDueAt gets the all-day DUE date as a time.Time.
+func (todo *VTodo) GetAllDayDueAt() (time.Time, error) {
+	return todo.GetAllDayDueAtWithOptions()
+}
+
+// GetAllDayDueAtWithOptions parses an all-day DUE date with optional per-call
+// temporal arguments.
+func (todo *VTodo) GetAllDayDueAtWithOptions(ops ...any) (time.Time, error) {
 	return todo.getTimeProp(ComponentPropertyDue, true, ops...)
 }
 
@@ -1203,12 +1381,27 @@ func (timezone *VTimezone) SerializeTo(w io.Writer, serialConfig *SerializationC
 	return timezone.serializeThis(w, ComponentVTimezone, serialConfig)
 }
 
+// AddStandard creates, attaches, and returns a STANDARD observance subcomponent
+// for this VTIMEZONE (RFC 5545 section 3.6.5).
 func (timezone *VTimezone) AddStandard() *Standard {
 	e := NewStandard()
 	timezone.addComponent(e)
 	return e
 }
 
+// AddDaylight creates, attaches, and returns a DAYLIGHT observance subcomponent
+// for this VTIMEZONE (RFC 5545 section 3.6.5).
+func (timezone *VTimezone) AddDaylight() *Daylight {
+	e := NewDaylight()
+	timezone.addComponent(e)
+	return e
+}
+
+// NewTimezone creates a VTIMEZONE component with the supplied TZID.
+// Note: RFC 5545 section 3.6.5 requires every VTIMEZONE to contain at least one
+// STANDARD or DAYLIGHT subcomponent (each with DTSTART, TZOFFSETFROM, and
+// TZOFFSETTO) to be valid in calendar clients; call AddStandard or AddDaylight
+// to populate observance rules.
 func NewTimezone(tzId string) *VTimezone {
 	e := &VTimezone{
 		ComponentBase{
@@ -1220,6 +1413,10 @@ func NewTimezone(tzId string) *VTimezone {
 	return e
 }
 
+// AddTimezone creates and attaches a VTIMEZONE component with the supplied TZID.
+// Callers must populate at least one STANDARD or DAYLIGHT subcomponent (e.g.
+// via AddStandard/AddDaylight) with DTSTART, TZOFFSETFROM, and TZOFFSETTO for
+// the resulting VTIMEZONE to satisfy RFC 5545 section 3.6.5.
 func (cal *Calendar) AddTimezone(id string) *VTimezone {
 	e := NewTimezone(id)
 	cal.addComponent(e)
@@ -1325,6 +1522,11 @@ func (standard *Standard) SerializeTo(w io.Writer, serialConfig *SerializationCo
 
 type Daylight struct {
 	ComponentBase
+}
+
+// NewDaylight creates an empty DAYLIGHT observance subcomponent for VTIMEZONE.
+func NewDaylight() *Daylight {
+	return &Daylight{ComponentBase: ComponentBase{}}
 }
 
 func (daylight *Daylight) Serialize(serialConfig *SerializationConfiguration) string {
@@ -1676,6 +1878,7 @@ type componentParseConfig struct {
 	unknownComponentPropertyHandler UnknownComponentPropertyHandler
 	unknownComponentHandler         UnknownComponentHandler
 	timezoneMapper                  TimezoneMapper
+	fallbackLocation                *time.Location
 	childOptions                    []any
 }
 
@@ -1730,6 +1933,22 @@ func parseComponentOptions(opts ...any) (componentParseConfig, error) {
 				cfg.timezoneMapper = TimezoneMapper(opt)
 			}
 			cfg.childOptions = append(cfg.childOptions, opt)
+		case FallbackLocationOption:
+			if opt.location == nil {
+				return cfg, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			cfg.fallbackLocation = opt.location
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case *time.Location:
+			if opt == nil {
+				return cfg, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			cfg.fallbackLocation = opt
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case time.Location:
+			loc := opt
+			cfg.fallbackLocation = &loc
+			cfg.childOptions = append(cfg.childOptions, opt)
 		default:
 			return cfg, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
@@ -1747,7 +1966,10 @@ const maxComponentNestingDepth = 1000
 
 func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (ComponentBase, error) {
 	cfg, err := parseComponentOptions(opts...)
-	cb := ComponentBase{timezoneMapper: cfg.timezoneMapper}
+	cb := ComponentBase{
+		timezoneMapper:   cfg.timezoneMapper,
+		fallbackLocation: cfg.fallbackLocation,
+	}
 	if err != nil {
 		return cb, err
 	}
