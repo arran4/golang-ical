@@ -2,6 +2,7 @@ package ics
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -97,6 +98,15 @@ type RecurrenceRule struct {
 
 // ParseRecurrenceRule parses an RRULE value string (without the "RRULE:" prefix)
 // into a RecurrenceRule struct.
+//
+// Parsing is deliberately permissive and historical: unrecognized or
+// unsupported rule parts (including RFC 7529 RSCALE and SKIP) are ignored, so
+// the result only describes Gregorian RFC 5545 semantics. The released
+// RecurrenceRule also stores UNTIL only as a time.Time plus UntilDateOnly, so a
+// floating UNTIL cannot later be told apart from a UTC one; use
+// ParseRecurrenceRuleWithTemporal to keep that information, and
+// ValidateRecurrenceRuleString, CheckRecurrenceRuleSupport or
+// StrictRecurrenceRule for strict interpretation.
 func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 	rule, _, err := ParseRecurrenceRuleWithTemporal(s)
 	return rule, err
@@ -105,10 +115,12 @@ func ParseRecurrenceRule(s string) (*RecurrenceRule, error) {
 // ParseRecurrenceRuleWithTemporal parses an RRULE value string and also
 // returns the native TemporalValue (CivilDate, FloatingDateTime, or
 // UTCDateTime) of its UNTIL part when present, preserving floating vs UTC
-// representation without expanding the RecurrenceRule struct layout.
+// representation without expanding the RecurrenceRule struct layout. Pass the
+// returned value to RecurrenceRule.StringForStart via WithOriginalUntil to
+// validate it against DTSTART without losing the original representation.
 //
-// Recognized but unimplemented RFC 7529 extensions (RSCALE, SKIP) fail with
-// ErrUnsupportedRecurrenceRule rather than silently dropping extension state.
+// Like ParseRecurrenceRule it ignores unsupported extension parts such as RFC
+// 7529 RSCALE and SKIP. A leap-month BYMONTH token still returns a parse error.
 func ParseRecurrenceRuleWithTemporal(s string) (*RecurrenceRule, TemporalValue, error) {
 	rule := &RecurrenceRule{
 		Interval: 1,
@@ -203,7 +215,10 @@ func ParseRecurrenceRuleWithTemporal(s string) (*RecurrenceRule, TemporalValue, 
 				return nil, nil, fmt.Errorf("invalid WKST value: %q", value)
 			}
 		case rruleKeyRScale, rruleKeySkip:
-			return nil, nil, fmt.Errorf("%w: RFC 7529 rule part %s is not supported", ErrUnsupportedRecurrenceRule, key)
+			// RFC 7529 extension boundary. Historical permissive parsing keeps
+			// ignoring these parts (the raw property text is preserved elsewhere),
+			// so the resulting RecurrenceRule has Gregorian/OMIT semantics only.
+			// CheckRecurrenceRuleSupport and StrictRecurrenceRule report them.
 		default:
 			// Permissive parsing ignores unrecognized extension keys per RFC 5545 §3.3.10;
 			// use CheckRecurrenceRuleSupport or StrictRecurrenceRule to reject unsupported parts.
@@ -294,6 +309,17 @@ func parseAndValidateRecurrenceRuleString(raw string) (*RecurrenceRule, Temporal
 	)
 
 	parts := strings.Split(raw, ";")
+
+	// RFC 7529: the calendar system is only known once RSCALE has been seen, and
+	// rule parts may appear in any order. Calendar-specific numeric ceilings
+	// (Gregorian months, 366 days, ...) apply only to Gregorian rules.
+	nonGregorian := false
+	for _, part := range parts {
+		if k, v, ok := strings.Cut(part, "="); ok && rruleKey(upperASCIIToken(k)) == rruleKeyRScale {
+			nonGregorian = !equalASCIIToken(v, "GREGORIAN")
+		}
+	}
+
 	for _, part := range parts {
 		if part == "" {
 			return nil, nil, false, fmt.Errorf("%w: empty RRULE segment in %q", ErrInvalidRecurrenceRule, raw)
@@ -328,48 +354,48 @@ func parseAndValidateRecurrenceRuleString(raw string) (*RecurrenceRule, Temporal
 			untilTV = tv
 		case rruleKeyCount:
 			hasCount = true
-			rule.Count, err = strconv.Atoi(value)
+			rule.Count, err = parseStrictUnsigned(value, 0)
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid COUNT %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyInterval:
 			hasInterval = true
-			rule.Interval, err = strconv.Atoi(value)
+			rule.Interval, err = parseStrictUnsigned(value, 0)
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid INTERVAL %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyBySecond:
-			rule.BySecond, err = parseIntList(value)
+			rule.BySecond, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictUnsigned(s, 2) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYSECOND %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByMinute:
-			rule.ByMinute, err = parseIntList(value)
+			rule.ByMinute, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictUnsigned(s, 2) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYMINUTE %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByHour:
-			rule.ByHour, err = parseIntList(value)
+			rule.ByHour, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictUnsigned(s, 2) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYHOUR %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByDay:
-			rule.ByDay, err = parseWeekdayNumList(upperASCIIToken(value))
+			rule.ByDay, err = parseStrictWeekdayNumList(value)
 			if err != nil {
-				return nil, nil, false, fmt.Errorf("%w: %v", ErrInvalidRecurrenceRule, err)
+				return nil, nil, false, fmt.Errorf("%w: invalid BYDAY %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByMonthDay:
-			rule.ByMonthDay, err = parseIntList(value)
+			rule.ByMonthDay, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictSigned(s, 2) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYMONTHDAY %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByYearDay:
-			rule.ByYearDay, err = parseIntList(value)
+			rule.ByYearDay, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictSigned(s, 3) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYYEARDAY %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
 		case rruleKeyByWeekNo:
-			rule.ByWeekNo, err = parseIntList(value)
+			rule.ByWeekNo, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictSigned(s, 2) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYWEEKNO %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
@@ -383,7 +409,7 @@ func parseAndValidateRecurrenceRuleString(raw string) (*RecurrenceRule, Temporal
 				hasMonthLeap = true
 			}
 		case rruleKeyBySetPos:
-			rule.BySetPos, err = parseIntList(value)
+			rule.BySetPos, err = parseStrictIntList(value, func(s string) (int, error) { return parseStrictSigned(s, 3) })
 			if err != nil {
 				return nil, nil, false, fmt.Errorf("%w: invalid BYSETPOS %q: %v", ErrInvalidRecurrenceRule, value, err)
 			}
@@ -415,14 +441,14 @@ func parseAndValidateRecurrenceRuleString(raw string) (*RecurrenceRule, Temporal
 	if hasSkip && !hasRScale {
 		return nil, nil, false, fmt.Errorf("%w: RFC 7529 SKIP requires RSCALE", ErrInvalidRecurrenceRule)
 	}
-	if hasMonthLeap && !hasRScale {
-		return nil, nil, false, fmt.Errorf("%w: leap month BYMONTH suffix requires RSCALE", ErrInvalidRecurrenceRule)
+	if hasMonthLeap && !nonGregorian {
+		return nil, nil, false, fmt.Errorf("%w: leap month BYMONTH suffix requires a non-Gregorian RSCALE", ErrInvalidRecurrenceRule)
 	}
 
 	if err := validateRecurrenceRuleParts(
 		rule.Freq, hasUntil, rule.Count, hasCount, rule.Interval, hasInterval,
 		rule.BySecond, rule.ByMinute, rule.ByHour, rule.ByDay,
-		rule.ByMonthDay, rule.ByYearDay, rule.ByWeekNo, rule.ByMonth, hasRScale,
+		rule.ByMonthDay, rule.ByYearDay, rule.ByWeekNo, rule.ByMonth, nonGregorian,
 		rule.BySetPos, rule.Wkst,
 	); err != nil {
 		return nil, nil, hasRScale || hasSkip, err
@@ -434,7 +460,7 @@ func parseAndValidateRecurrenceRuleString(raw string) (*RecurrenceRule, Temporal
 func validateRecurrenceRuleParts(
 	freq Frequency, hasUntil bool, count int, hasCount bool, interval int, hasInterval bool,
 	bySecond, byMinute, byHour []int, byDay []WeekdayNum,
-	byMonthDay, byYearDay, byWeekNo, byMonth []int, allowNonGregorianMonth bool,
+	byMonthDay, byYearDay, byWeekNo, byMonth []int, nonGregorian bool,
 	bySetPos []int, wkst Weekday,
 ) error {
 	if !isValidFrequency(freq) {
@@ -478,7 +504,7 @@ func validateRecurrenceRuleParts(
 		if !isValidWeekday(wd.Day) {
 			return fmt.Errorf("%w: invalid BYDAY weekday %q", ErrInvalidRecurrenceRule, wd.Day)
 		}
-		if wd.OrdWeek < -53 || wd.OrdWeek > 53 {
+		if !nonGregorian && (wd.OrdWeek < -53 || wd.OrdWeek > 53) {
 			return fmt.Errorf("%w: BYDAY ordinal %d out of range -53..53", ErrInvalidRecurrenceRule, wd.OrdWeek)
 		}
 		if wd.OrdWeek != 0 {
@@ -490,33 +516,32 @@ func validateRecurrenceRuleParts(
 			}
 		}
 	}
+	// Numeric ceilings below are Gregorian calendar semantics (RFC 5545 §3.3.10).
+	// RFC 7529 RSCALE calendars define their own month/day/week ranges, so only
+	// the calendar-independent lexical rules (non-zero, digit counts) apply there.
 	for _, md := range byMonthDay {
-		if md == 0 || md < -31 || md > 31 {
-			return fmt.Errorf("%w: BYMONTHDAY %d out of range -31..-1 or 1..31", ErrInvalidRecurrenceRule, md)
+		if md == 0 || (!nonGregorian && (md < -31 || md > 31)) {
+			return fmt.Errorf("%w: BYMONTHDAY %d out of range", ErrInvalidRecurrenceRule, md)
 		}
 	}
 	for _, yd := range byYearDay {
-		if yd == 0 || yd < -366 || yd > 366 {
-			return fmt.Errorf("%w: BYYEARDAY %d out of range -366..-1 or 1..366", ErrInvalidRecurrenceRule, yd)
+		if yd == 0 || (!nonGregorian && (yd < -366 || yd > 366)) {
+			return fmt.Errorf("%w: BYYEARDAY %d out of range", ErrInvalidRecurrenceRule, yd)
 		}
 	}
 	for _, wn := range byWeekNo {
-		if wn == 0 || wn < -53 || wn > 53 {
-			return fmt.Errorf("%w: BYWEEKNO %d out of range -53..-1 or 1..53", ErrInvalidRecurrenceRule, wn)
+		if wn == 0 || (!nonGregorian && (wn < -53 || wn > 53)) {
+			return fmt.Errorf("%w: BYWEEKNO %d out of range", ErrInvalidRecurrenceRule, wn)
 		}
 	}
-	maxMonth := 12
-	if allowNonGregorianMonth {
-		maxMonth = 13
-	}
 	for _, mo := range byMonth {
-		if mo < 1 || mo > maxMonth {
-			return fmt.Errorf("%w: BYMONTH %d out of range 1..%d", ErrInvalidRecurrenceRule, mo, maxMonth)
+		if mo < 1 || (!nonGregorian && mo > 12) {
+			return fmt.Errorf("%w: BYMONTH %d out of range", ErrInvalidRecurrenceRule, mo)
 		}
 	}
 	for _, sp := range bySetPos {
-		if sp == 0 || sp < -366 || sp > 366 {
-			return fmt.Errorf("%w: BYSETPOS %d out of range -366..-1 or 1..366", ErrInvalidRecurrenceRule, sp)
+		if sp == 0 || (!nonGregorian && (sp < -366 || sp > 366)) {
+			return fmt.Errorf("%w: BYSETPOS %d out of range", ErrInvalidRecurrenceRule, sp)
 		}
 	}
 	if wkst != "" && !isValidWeekday(wkst) {
@@ -576,22 +601,92 @@ func parseStrictByMonthList(s string) ([]int, bool, error) {
 	parts := strings.Split(s, ",")
 	result := make([]int, 0, len(parts))
 	hasLeap := false
-	for _, p := range parts {
-		tok := strings.TrimSpace(p)
-		if tok == "" {
-			return nil, false, fmt.Errorf("empty month value")
-		}
+	for _, tok := range parts {
+		// RFC 7529: monthnum = 1*2DIGIT ["L"]
 		if strings.HasSuffix(tok, "L") || strings.HasSuffix(tok, "l") {
 			hasLeap = true
 			tok = tok[:len(tok)-1]
 		}
-		n, err := strconv.Atoi(tok)
+		n, err := parseStrictUnsigned(tok, 2)
 		if err != nil {
 			return nil, false, err
 		}
 		result = append(result, n)
 	}
 	return result, hasLeap, nil
+}
+
+// parseStrictUnsigned parses 1*maxDigits ASCII digits (maxDigits 0 means
+// unbounded). Signs, whitespace and other characters are rejected, unlike the
+// permissive strconv-based helpers used for historical parsing.
+func parseStrictUnsigned(s string, maxDigits int) (int, error) {
+	if s == "" {
+		return 0, fmt.Errorf("empty number")
+	}
+	if maxDigits > 0 && len(s) > maxDigits {
+		return 0, fmt.Errorf("%q has more than %d digits", s, maxDigits)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("%q must contain only ASCII digits", s)
+		}
+	}
+	return strconv.Atoi(s)
+}
+
+// parseStrictSigned parses [plus / minus] 1*maxDigits ASCII digits.
+func parseStrictSigned(s string, maxDigits int) (int, error) {
+	sign := 1
+	if s != "" && (s[0] == '+' || s[0] == '-') {
+		if s[0] == '-' {
+			sign = -1
+		}
+		s = s[1:]
+	}
+	n, err := parseStrictUnsigned(s, maxDigits)
+	return sign * n, err
+}
+
+func parseStrictIntList(s string, parse func(string) (int, error)) ([]int, error) {
+	parts := strings.Split(s, ",")
+	result := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n, err := parse(p)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, n)
+	}
+	return result, nil
+}
+
+// parseStrictWeekdayNumList parses weekdaynum = [[plus / minus] ordwk] weekday
+// with ordwk = 1*2DIGIT. A zero ordinal is rejected as it cannot be
+// distinguished from an absent ordinal in WeekdayNum.
+func parseStrictWeekdayNumList(s string) ([]WeekdayNum, error) {
+	parts := strings.Split(s, ",")
+	result := make([]WeekdayNum, 0, len(parts))
+	for _, tok := range parts {
+		if len(tok) < 2 {
+			return nil, fmt.Errorf("invalid weekdaynum %q", tok)
+		}
+		day := Weekday(upperASCIIToken(tok[len(tok)-2:]))
+		if !isValidWeekday(day) {
+			return nil, fmt.Errorf("invalid weekday in %q", tok)
+		}
+		ord := 0
+		if ordStr := tok[:len(tok)-2]; ordStr != "" {
+			var err error
+			if ord, err = parseStrictSigned(ordStr, 2); err != nil {
+				return nil, fmt.Errorf("invalid ordinal in %q: %w", tok, err)
+			}
+			if ord == 0 {
+				return nil, fmt.Errorf("zero ordinal in %q", tok)
+			}
+		}
+		result = append(result, WeekdayNum{OrdWeek: ord, Day: day})
+	}
+	return result, nil
 }
 
 // UntilForm identifies the RFC 5545 §3.3.10 representation form expected for
@@ -643,7 +738,7 @@ func WithOriginalUntil(v TemporalValue) OriginalUntilOption {
 // PreserveUntil returns the original UNTIL representation verbatim without
 // converting mismatched representations.
 func PreserveUntil(ctx UntilResolutionContext, _ ...any) (TemporalValue, error) {
-	if ctx.OriginalUntil == nil {
+	if isNilTemporalValue(ctx.OriginalUntil) {
 		return nil, fmt.Errorf("%w: %w: missing UNTIL temporal value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
 	}
 	return ctx.OriginalUntil, nil
@@ -655,7 +750,7 @@ func RejectMismatchedUntil(ctx UntilResolutionContext, _ ...any) (TemporalValue,
 	if ctx.Reason != nil {
 		return nil, ctx.Reason
 	}
-	if ctx.OriginalUntil == nil {
+	if isNilTemporalValue(ctx.OriginalUntil) {
 		return nil, fmt.Errorf("%w: %w: missing UNTIL temporal value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
 	}
 	return ctx.OriginalUntil, nil
@@ -666,7 +761,7 @@ func RejectMismatchedUntil(ctx UntilResolutionContext, _ ...any) (TemporalValue,
 // FloatingDateTime -> UTCDateTime or DATE <-> DATE-TIME).
 func ConvertUnambiguousUntil(ctx UntilResolutionContext, ops ...any) (TemporalValue, error) {
 	if ctx.Reason == nil {
-		if ctx.OriginalUntil == nil {
+		if isNilTemporalValue(ctx.OriginalUntil) {
 			return nil, fmt.Errorf("%w: %w: missing UNTIL temporal value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
 		}
 		return ctx.OriginalUntil, nil
@@ -688,8 +783,8 @@ func ConvertUnambiguousUntil(ctx UntilResolutionContext, ops ...any) (TemporalVa
 // It rejects STANDARD/DAYLIGHT observances (whose local DTSTART carries no
 // timezone) and DATE <-> DATE-TIME mismatches.
 func ResolveUntilInStartLocation(ctx UntilResolutionContext, ops ...any) (TemporalValue, error) {
-	if ctx.Reason == nil {
-		return ctx.OriginalUntil, nil
+	if ctx.Reason == nil || isNilTemporalValue(ctx.OriginalUntil) {
+		return RejectMismatchedUntil(ctx)
 	}
 	if ctx.ComponentType == ComponentStandard || ctx.ComponentType == ComponentDaylight {
 		return nil, ctx.Reason
@@ -740,10 +835,10 @@ func ResolveUntilInLocation(loc *time.Location) UntilResolver {
 		if loc == nil {
 			return nil, fmt.Errorf("%w: ResolveUntilInLocation requires non-nil *time.Location", ErrInvalidOpArg)
 		}
-		if ctx.Reason == nil {
-			return ctx.OriginalUntil, nil
+		if ctx.Reason == nil || isNilTemporalValue(ctx.OriginalUntil) {
+			return RejectMismatchedUntil(ctx)
 		}
-		if _, isDate := ctx.OriginalUntil.(CivilDate); isDate || ctx.ExpectedForm == UntilFormDate {
+		if isDate := ctx.OriginalUntil.ValueType() == ValueDataTypeDate; isDate || ctx.ExpectedForm == UntilFormDate {
 			return nil, ctx.Reason
 		}
 		switch ctx.ExpectedForm {
@@ -789,16 +884,22 @@ func ResolveUntilInLocation(loc *time.Location) UntilResolver {
 // ResolveRecurrenceUntil validates or converts originalUntil against ctx using
 // optional UntilResolver and temporal options. When no UntilResolver is passed,
 // incompatible representations fail with RejectMismatchedUntil rather than
-// silently rewriting local clock digits as UTC.
+// silently rewriting local clock digits as UTC. Resolver output must serialize
+// as a single DATE or DATE-TIME value, even when it differs from the expected form.
 func ResolveRecurrenceUntil(rule *RecurrenceRule, originalUntil TemporalValue, ctx RecurrenceContext, ops ...any) (TemporalValue, error) {
-	if originalUntil == nil {
-		return nil, fmt.Errorf("%w: %w: nil UNTIL value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
+	resolved, _, err := resolveRecurrenceUntil(rule, originalUntil, ctx, ops...)
+	return resolved, err
+}
+
+func resolveRecurrenceUntil(rule *RecurrenceRule, originalUntil TemporalValue, ctx RecurrenceContext, ops ...any) (TemporalValue, string, error) {
+	if isNilTemporalValue(originalUntil) {
+		return nil, "", fmt.Errorf("%w: %w: nil UNTIL value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
 	}
 	if err := validateComponentEligibleForRecurrence(ctx.ComponentType); err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if ctx.DTStart == nil {
-		return nil, fmt.Errorf("%w: nil DTSTART TemporalValue", ErrInvalidOpArg)
+	if isNilTemporalValue(ctx.DTStart) {
+		return nil, "", fmt.Errorf("%w: nil DTSTART TemporalValue", ErrInvalidOpArg)
 	}
 
 	var (
@@ -812,18 +913,18 @@ func ResolveRecurrenceUntil(rule *RecurrenceRule, originalUntil TemporalValue, c
 		case func(UntilResolutionContext, ...any) (TemporalValue, error):
 			resolver = UntilResolver(v)
 		case nil:
-			return nil, fmt.Errorf("%w: nil option at index %d", ErrInvalidOpArg, i)
+			return nil, "", fmt.Errorf("%w: nil option at index %d", ErrInvalidOpArg, i)
 		default:
 			temporalOps = append(temporalOps, op)
 		}
 	}
 	if _, err := parseTemporalOptions(temporalOps...); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	expectedForm, startErr := expectedUntilForm(ctx)
 	if startErr != nil {
-		return nil, startErr
+		return nil, "", startErr
 	}
 
 	reason := matchUntilRepresentation(originalUntil, expectedForm, ctx.ComponentType)
@@ -838,7 +939,52 @@ func ResolveRecurrenceUntil(rule *RecurrenceRule, originalUntil TemporalValue, c
 	if resolver == nil {
 		resolver = RejectMismatchedUntil
 	}
-	return resolver(resCtx, temporalOps...)
+	resolved, err := resolver(resCtx, temporalOps...)
+	if err != nil {
+		return nil, "", err
+	}
+	// A resolver may deliberately preserve a nonstandard representation (for
+	// example PreserveUntil), so only unusable results are rejected here.
+	if isNilTemporalValue(resolved) {
+		return nil, "", fmt.Errorf("%w: %w: UntilResolver returned a nil UNTIL value", ErrInvalidRecurrenceRule, ErrInvalidValueType)
+	}
+	wire, err := recurrenceUntilWire(resolved)
+	if err != nil {
+		return nil, "", err
+	}
+	return resolved, wire, nil
+}
+
+// recurrenceUntilWire checks the serialized value independently of DTSTART.
+// An explicit resolver may retain a different form, including a leap second
+// which Go's time parser cannot represent.
+func recurrenceUntilWire(until TemporalValue) (string, error) {
+	wire := until.String()
+	check := upperASCIIToken(wire)
+	if (len(check) == 15 || len(check) == 16) && check[13:15] == "60" {
+		check = check[:13] + "59" + check[15:]
+	}
+	if !timeStampVariations.MatchString(check) {
+		return "", fmt.Errorf("%w: %w: malformed UNTIL value %q", ErrInvalidRecurrenceRule, ErrInvalidValueType, wire)
+	}
+	if _, _, _, err := parseStrictRecurrenceUntil(check); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidValueType, err)
+	}
+	return wire, nil
+}
+
+// isNilTemporalValue reports whether v is nil or an interface holding a nil
+// value (a typed nil), on which calling methods could panic.
+func isNilTemporalValue(v TemporalValue) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
 }
 
 func validateComponentEligibleForRecurrence(ct ComponentType) error {
@@ -858,7 +1004,7 @@ func expectedUntilForm(ctx RecurrenceContext) (UntilForm, error) {
 		return UntilFormUTCDateTime, nil
 	}
 	switch ctx.DTStart.(type) {
-	case CivilDate:
+	case CivilDate, *CivilDate:
 		return UntilFormDate, nil
 	case FloatingDateTime, *FloatingDateTime:
 		return UntilFormFloatingDateTime, nil
@@ -875,7 +1021,8 @@ func expectedUntilForm(ctx RecurrenceContext) (UntilForm, error) {
 func matchUntilRepresentation(until TemporalValue, expected UntilForm, ct ComponentType) error {
 	switch expected {
 	case UntilFormDate:
-		if _, ok := until.(CivilDate); ok {
+		switch until.(type) {
+		case CivilDate, *CivilDate:
 			return nil
 		}
 		return fmt.Errorf("%w: %w: UNTIL must be DATE when DTSTART is DATE", ErrInvalidRecurrenceRule, ErrInvalidValueType)
@@ -968,7 +1115,7 @@ func ValidateRecurrenceRuleContext(raw string, ctx RecurrenceContext, ops ...any
 		return err
 	}
 
-	if ctx.DTStart == nil {
+	if isNilTemporalValue(ctx.DTStart) {
 		return fmt.Errorf("%w: missing DTSTART context", ErrInvalidRecurrenceRule)
 	}
 
@@ -1092,6 +1239,14 @@ func (r *RecurrenceRule) String() string {
 // WithOriginalUntil / UntilResolver options) per RFC 5545 §3.3.10, §3.6.5,
 // and Erratum 4414.
 //
+// Limitation: the released RecurrenceRule keeps UNTIL only as a time.Time and
+// UntilDateOnly, so the legacy parser has already discarded whether a DATE-TIME
+// UNTIL was floating or UTC. Without WithOriginalUntil, StringForStart can only
+// reconstruct a representation from that projection (floating when start is
+// floating, otherwise UTC) and cannot detect a mismatch that information no
+// longer records. Pass the value returned by ParseRecurrenceRuleWithTemporal
+// via WithOriginalUntil to retain the original representation.
+//
 // When WithOriginalUntil is supplied with an inconsistent UNTIL representation
 // (such as a floating UNTIL paired with a TZID DTSTART or STANDARD/DAYLIGHT
 // observance), StringForStart rejects the mismatch by default unless an
@@ -1101,7 +1256,7 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue, ops ...any) (string
 	if r == nil {
 		return "", ErrInvalidOpArg
 	}
-	if start == nil {
+	if isNilTemporalValue(start) {
 		return "", fmt.Errorf("%w: nil DTSTART TemporalValue", ErrInvalidOpArg)
 	}
 
@@ -1136,6 +1291,9 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue, ops ...any) (string
 		}
 	}
 
+	if isNilTemporalValue(start) {
+		return "", fmt.Errorf("%w: nil DTSTART TemporalValue", ErrInvalidOpArg)
+	}
 	if err := validateComponentEligibleForRecurrence(compType); err != nil {
 		return "", err
 	}
@@ -1145,23 +1303,23 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue, ops ...any) (string
 		DTStart:       start,
 	}
 
+	expected, err := expectedUntilForm(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	if hasOrigOpt {
-		if origUntil == nil && r.Until.IsZero() {
+		if isNilTemporalValue(origUntil) && r.Until.IsZero() {
 			return r.formatWithUntil(""), nil
 		}
-		resolved, err := ResolveRecurrenceUntil(r, origUntil, ctx, resolveOps...)
+		_, wire, err := resolveRecurrenceUntil(r, origUntil, ctx, resolveOps...)
 		if err != nil {
 			return "", err
 		}
-		return r.formatWithUntil(resolved.String()), nil
+		return r.formatWithUntil(wire), nil
 	}
 
 	if !r.Until.IsZero() {
-		expected, err := expectedUntilForm(ctx)
-		if err != nil {
-			return "", err
-		}
-
 		// Synthesize representative TemporalValue from RecurrenceRule fields when
 		// the caller did not supply WithOriginalUntil. Note that non-date-only
 		// RecurrenceRule.Until represents an instant matching UTC/TZID unless start
@@ -1190,17 +1348,21 @@ func (r *RecurrenceRule) StringForStart(start TemporalValue, ops ...any) (string
 		}
 
 		if hasResolver {
-			resolved, err := ResolveRecurrenceUntil(r, synthesized, ctx, resolveOps...)
+			_, wire, err := resolveRecurrenceUntil(r, synthesized, ctx, resolveOps...)
 			if err != nil {
 				return "", err
 			}
-			return r.formatWithUntil(resolved.String()), nil
+			return r.formatWithUntil(wire), nil
 		}
 
 		if reason := matchUntilRepresentation(synthesized, expected, compType); reason != nil {
 			return "", reason
 		}
-		return r.formatWithUntil(synthesized.String()), nil
+		wire, err := recurrenceUntilWire(synthesized)
+		if err != nil {
+			return "", err
+		}
+		return r.formatWithUntil(wire), nil
 	}
 	return r.formatWithUntil(""), nil
 }

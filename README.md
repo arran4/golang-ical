@@ -513,6 +513,10 @@ cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
 
 Use `ValidateRecurrenceRuleString` for standalone grammar checks, `ValidateRecurrenceRuleContext` / `ValidateComponentRecurrence` for `DTSTART` and component compatibility, and `CheckRecurrenceRuleSupport` (or `StrictRecurrenceRule(true)`) to detect unsupported extensions such as RFC 7529 `RSCALE` and `SKIP`.
 
+The legacy `RecurrenceRule` fields lose the floating versus UTC distinction for a DATE-TIME `UNTIL`. Keep the original temporal value when that distinction matters. A resolver may preserve a mismatch with `DTSTART` when its output is a valid standalone DATE or DATE-TIME.
+
+Calendar parsing and serialization retain the original RRULE text, including extensions. Permissive typed interpretation ignores extension parts and can fail on values such as a leap-month `BYMONTH=5L`. The grammar checker applies the numeric syntax rules for non-Gregorian `RSCALE` values without validating calendar-specific ranges. Native RRULE expansion is outside the scope of these helpers.
+
 ## Design principles
 
 - Existing behaviour, backward compatibility and RFC compliance.

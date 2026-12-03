@@ -235,6 +235,25 @@ func ExampleParseRecurrenceRuleWithTemporal() {
 	// DATE-TIME FREQ=WEEKLY;UNTIL=20260301T100000
 }
 
+func ExampleRecurrenceRule_StringForStart_originalUntil() {
+	start := ics.UTCDateTime{Time: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
+	for _, text := range []string{"FREQ=DAILY;UNTIL=20261231T090000", "FREQ=DAILY;UNTIL=20261231T090000Z"} {
+		rule, original, err := ics.ParseRecurrenceRuleWithTemporal(text)
+		if err != nil {
+			panic(err)
+		}
+		// The legacy RecurrenceRule projection formats both UNTIL values alike.
+		fmt.Println(rule.String())
+		_, err = rule.StringForStart(start, ics.WithOriginalUntil(original))
+		fmt.Printf("UNTIL %s matches UTC DTSTART: %t\n", original, err == nil)
+	}
+	// Output:
+	// FREQ=DAILY;UNTIL=20261231T090000Z
+	// UNTIL 20261231T090000 matches UTC DTSTART: false
+	// FREQ=DAILY;UNTIL=20261231T090000Z
+	// UNTIL 20261231T090000Z matches UTC DTSTART: true
+}
+
 func ExampleResolveUntilInStartLocation() {
 	ny, _ := time.LoadLocation("America/New_York")
 	dtStart := ics.ZonedDateTime{

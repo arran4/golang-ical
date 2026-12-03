@@ -196,3 +196,63 @@ func TestPeriodOptionPropagationAndValidation(t *testing.T) {
 		assert.True(t, ok)
 	})
 }
+
+func TestRecurrenceDateStrictOptionPrecedence(t *testing.T) {
+	fallback := time.FixedZone("fallback", 2*3600)
+	mapped := time.FixedZone("mapped", 3*3600)
+	mapper := TimezoneMapper(func(id string) *time.Location {
+		if id == "Test/Zone" {
+			return mapped
+		}
+		return nil
+	})
+	cal, err := ParseCalendarWithOptions(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"+
+		"UID:period-strict\r\nDTSTART:20261202T090000\r\n"+
+		"RDATE;VALUE=PERIOD:20261203T090000/PT1H\r\n"+
+		"RDATE;VALUE=PERIOD;TZID=Test/Zone:20261204T090000/PT1H\r\n"+
+		"RDATE;VALUE=PERIOD;TZID=Test/Zone:20261205T090000Z/PT1H\r\n"+
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"), WithFallbackLocation(fallback), WithTimezoneMapper(mapper))
+	require.NoError(t, err)
+	event := cal.Events()[0]
+	for _, tc := range []struct {
+		name string
+		ops  []any
+		err  error
+	}{
+		{"final false", []any{StrictRecurrenceDates(true), StrictRecurrenceDates(false)}, nil},
+		{"final true", []any{StrictRecurrenceDates(false), StrictRecurrenceDates(true)}, ErrTimeValueMatchedButNotSupported},
+		{"explicit false before", []any{StrictTemporalOption(false), StrictRecurrenceDates(true)}, nil},
+		{"explicit false after", []any{StrictRecurrenceDates(true), StrictTemporalOption(false)}, nil},
+		{"explicit true", []any{StrictTemporalOption(true), StrictRecurrenceDates(true), StrictRecurrenceDates(false)}, ErrTimeValueMatchedButNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vals, err := event.GetRDateValues(tc.ops...)
+			require.ErrorIs(t, err, tc.err)
+			if tc.err != nil {
+				return
+			}
+			require.Len(t, vals, 3)
+			for i, loc := range []*time.Location{fallback, mapped, time.UTC} {
+				start, err := vals[i].StartTime()
+				require.NoError(t, err)
+				assert.Equal(t, time.Date(2026, 12, i+3, 9, 0, 0, 0, loc), start)
+			}
+		})
+	}
+
+	ops := []any{StrictTemporalOption(false), StrictRecurrenceDates(true)}
+	overrideMapper := TimezoneMapper(func(string) *time.Location { return time.UTC })
+	vals, err := event.GetRDateValues(append(ops, WithFallbackLocation(time.UTC), overrideMapper)...)
+	require.NoError(t, err)
+	for i, v := range vals {
+		start, err := v.StartTime()
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2026, 12, i+3, 9, 0, 0, 0, time.UTC), start)
+	}
+
+	event.SetProperty(ComponentPropertyExdate, "20261203T090000/PT1H")
+	_, err = event.GetExDateValues(ops...)
+	assert.ErrorIs(t, err, ErrInvalidValueType)
+	_, err = event.GetExDateValues(append(ops, StrictRecurrenceDates(false))...)
+	assert.NoError(t, err)
+}

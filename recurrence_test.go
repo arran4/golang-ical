@@ -1,6 +1,7 @@
 package ics
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -816,29 +817,131 @@ func TestRecurrenceGrammarContextualAndSupportSeparation(t *testing.T) {
 	})
 
 	t.Run("unsupported extensions vs calendar preservation", func(t *testing.T) {
-		rawICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//RFC7529//EN\r\nBEGIN:VEVENT\r\nUID:rscale-1\r\nDTSTART;TZID=Asia/Tokyo:20250129T090000\r\nRRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		rawICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//RFC7529//EN\r\nBEGIN:VEVENT\r\nUID:rscale-1\r\nDTSTART;TZID=Asia/Tokyo:20250129T090000\r\nRRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3;X-FOO=bar\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 
 		// Raw calendar parsing and serialization preserve RFC 7529 RRULE verbatim without data loss.
 		cal, err := ParseCalendar(strings.NewReader(rawICS))
 		require.NoError(t, err)
 		out := cal.Serialize(WithLineLength(0), WithNewLineWindows)
-		assert.Contains(t, out, "RRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3\r\n")
+		assert.Contains(t, out, "RRULE:RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3;X-FOO=bar\r\n")
 		roundTrip, err := ParseCalendar(strings.NewReader(cal.Serialize(WithNewLineWindows)))
 		require.NoError(t, err)
-		assert.Equal(t, "RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3", roundTrip.Events()[0].GetProperty(ComponentPropertyRrule).Value)
+		assert.Equal(t, "RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1;COUNT=3;X-FOO=bar", roundTrip.Events()[0].GetProperty(ComponentPropertyRrule).Value)
 
 		// Grammar validation succeeds on valid RFC 7529 syntax.
 		rawRule := cal.Events()[0].GetProperty(ComponentPropertyRrule).Value
 		require.NoError(t, ValidateRecurrenceRuleString(rawRule))
 
-		// Typed RecurrenceRule parsing rejects RSCALE/SKIP instead of silently ignoring them.
+		// Historical permissive typed parsing ignores RSCALE/SKIP rather than
+		// failing; the leap-month token "5L" is not an integer there, as in v0.3.8.
+		gregorian := NewEvent("rscale-permissive")
+		gregorian.SetStartAt(time.Date(2025, 1, 31, 9, 0, 0, 0, time.UTC))
+		gregorian.AddRrule("RSCALE=GREGORIAN;SKIP=FORWARD;FREQ=MONTHLY;BYMONTHDAY=31;COUNT=4")
+		rules, err := gregorian.GetRRules()
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+		assert.Equal(t, FrequencyMonthly, rules[0].Freq)
+		assert.Equal(t, 4, rules[0].Count)
 		_, err = cal.Events()[0].GetRRules()
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrUnsupportedRecurrenceRule)
+		assert.Error(t, err)
+
+		// Strict interpretation reports the unsupported semantics instead.
+		assert.ErrorIs(t, CheckRecurrenceRuleSupport("RSCALE=GREGORIAN;SKIP=FORWARD;FREQ=MONTHLY;BYMONTHDAY=31"), ErrUnsupportedRecurrenceRule)
+		assert.ErrorIs(t, ValidateComponentRecurrence(gregorian, StrictRecurrenceRule(true)), ErrUnsupportedRecurrenceRule)
+		assert.NoError(t, ValidateComponentRecurrence(gregorian))
 
 		// CheckRecurrenceRuleSupport distinguishes RFC 7529 and unknown extensions from standard parts.
 		assert.ErrorIs(t, CheckRecurrenceRuleSupport("FREQ=DAILY;X-FOO=bar"), ErrUnsupportedRecurrenceRule)
 		assert.NoError(t, CheckRecurrenceRuleSupport("FREQ=DAILY;COUNT=2"))
+	})
+
+	t.Run("strict lexical grammar", func(t *testing.T) {
+		for _, raw := range []string{
+			"FREQ=DAILY;COUNT=+5",
+			"FREQ=DAILY;COUNT=-5",
+			"FREQ=DAILY;COUNT= 5",
+			"FREQ=DAILY;INTERVAL=+2",
+			"FREQ=DAILY;INTERVAL=-2",
+			"FREQ=MINUTELY;BYSECOND=+5",
+			"FREQ=HOURLY;BYMINUTE=+30",
+			"FREQ=DAILY;BYMINUTE= 30",
+			"FREQ=DAILY;BYHOUR=+9",
+			"FREQ=DAILY;BYHOUR=1, 2",
+			"FREQ=DAILY;BYHOUR=1,",
+			"FREQ=YEARLY;BYMONTH=+1",
+			"FREQ=YEARLY;BYMONTH=001",
+			"FREQ=DAILY;BYSECOND=005",
+			"FREQ=MONTHLY;BYMONTHDAY=001",
+			"FREQ=MONTHLY;BYMONTHDAY=--1",
+			"FREQ=YEARLY;BYYEARDAY=0001",
+			"FREQ=YEARLY;BYWEEKNO=005",
+			"FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0001",
+			"FREQ=MONTHLY;BYDAY=001MO",
+			"FREQ=MONTHLY;BYDAY=+001MO",
+			"FREQ=MONTHLY;BYDAY= 1MO",
+			"FREQ=MONTHLY;BYDAY=1 MO",
+			"FREQ=MONTHLY;BYDAY=MO,",
+			"FREQ=DAILY;WKST= MO",
+		} {
+			t.Run(raw, func(t *testing.T) {
+				assert.ErrorIs(t, ValidateRecurrenceRuleString(raw), ErrInvalidRecurrenceRule)
+			})
+		}
+
+		for _, raw := range []string{
+			"FREQ=DAILY;COUNT=5",
+			"FREQ=DAILY;COUNT=0005",
+			"FREQ=MINUTELY;BYSECOND=05,60",
+			"FREQ=DAILY;BYHOUR=09",
+			"FREQ=YEARLY;BYMONTH=01,12",
+			"FREQ=MONTHLY;BYMONTHDAY=+1,-31,31",
+			"FREQ=YEARLY;BYYEARDAY=+1,-366,366",
+			"FREQ=YEARLY;BYWEEKNO=+1,-53,53;BYDAY=MO",
+			"FREQ=MONTHLY;BYDAY=+1MO,-1fr,53SU;BYSETPOS=+1,-366",
+			"freq=monthly;byday=1mo",
+		} {
+			assert.NoError(t, ValidateRecurrenceRuleString(raw), raw)
+		}
+
+		// The historical permissive parser keeps accepting what strict grammar rejects.
+		for _, raw := range []string{
+			"FREQ=DAILY;COUNT=+5",
+			"FREQ=DAILY;BYHOUR=+9",
+			"FREQ=YEARLY;BYMONTH=001",
+			"FREQ=DAILY;BYMINUTE= 30",
+			"FREQ=MONTHLY;BYDAY=001MO",
+		} {
+			_, err := ParseRecurrenceRule(raw)
+			assert.NoError(t, err, raw)
+		}
+	})
+
+	t.Run("RSCALE separates syntax semantics and support", func(t *testing.T) {
+		// Calendar-specific ceilings are not Gregorian ones for other RSCALE calendars.
+		nonGregorian := []string{
+			"RSCALE=HEBREW;FREQ=YEARLY;BYYEARDAY=385",
+			"RSCALE=ETHIOPIC;FREQ=YEARLY;BYMONTH=13",
+			"RSCALE=CHINESE;SKIP=FORWARD;FREQ=YEARLY;BYMONTH=5L;BYMONTHDAY=1",
+			"BYMONTH=13;FREQ=YEARLY;RSCALE=ETHIOPIC",
+		}
+		for _, raw := range nonGregorian {
+			assert.NoError(t, ValidateRecurrenceRuleString(raw), raw)
+			assert.ErrorIs(t, CheckRecurrenceRuleSupport(raw), ErrUnsupportedRecurrenceRule, raw)
+		}
+
+		// Lexical rules still apply, and Gregorian semantics apply to GREGORIAN.
+		for _, raw := range []string{
+			"RSCALE=HEBREW;FREQ=YEARLY;BYYEARDAY=0",
+			"RSCALE=HEBREW;FREQ=YEARLY;BYYEARDAY=+0001",
+			"RSCALE=HEBREW;FREQ=YEARLY;BYMONTH=+5",
+			"RSCALE=GREGORIAN;FREQ=YEARLY;BYMONTH=5L",
+			"RSCALE=GREGORIAN;FREQ=YEARLY;BYMONTH=13",
+			"RSCALE=GREGORIAN;FREQ=YEARLY;BYYEARDAY=367",
+			"FREQ=YEARLY;BYYEARDAY=385",
+			"SKIP=FORWARD;FREQ=YEARLY",
+		} {
+			assert.ErrorIs(t, ValidateRecurrenceRuleString(raw), ErrInvalidRecurrenceRule, raw)
+		}
 	})
 
 	t.Run("contextual validation across DTSTART value types and component types", func(t *testing.T) {
@@ -949,6 +1052,154 @@ func TestUntilResolutionContractsAndStringForStart(t *testing.T) {
 	assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T090000Z", rule.String())
 }
 
+// TestUntilResolverResultContract covers the result contract of custom
+// UntilResolver callbacks: nil and typed nil values, errors, unusable values and
+// deliberately preserved nonstandard representations.
+func TestUntilResolverResultContract(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+	zonedStart := ZonedDateTime{Year: 2026, Month: 12, Day: 1, Hour: 9, TZID: "America/New_York", Location: ny}
+	rule, floating, err := ParseRecurrenceRuleWithTemporal("FREQ=DAILY;UNTIL=20261231T090000")
+	require.NoError(t, err)
+
+	resolve := func(r UntilResolver) (string, error) {
+		return rule.StringForStart(zonedStart, WithOriginalUntil(floating), r)
+	}
+
+	t.Run("nil and typed nil results do not panic", func(t *testing.T) {
+		for name, res := range map[string]TemporalValue{
+			"untyped nil":      nil,
+			"nil floating ptr": (*FloatingDateTime)(nil),
+			"nil UTC ptr":      (*UTCDateTime)(nil),
+			"nil zoned ptr":    (*ZonedDateTime)(nil),
+			"nil date ptr":     (*CivilDate)(nil),
+		} {
+			res := res
+			t.Run(name, func(t *testing.T) {
+				_, err := resolve(func(UntilResolutionContext, ...any) (TemporalValue, error) { return res, nil })
+				assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+				assert.ErrorIs(t, err, ErrInvalidValueType)
+			})
+		}
+	})
+
+	t.Run("resolver errors propagate and win over results", func(t *testing.T) {
+		boom := errors.New("resolver failed")
+		_, err := resolve(func(UntilResolutionContext, ...any) (TemporalValue, error) {
+			return UTCDateTime{Time: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}, boom
+		})
+		assert.ErrorIs(t, err, boom)
+	})
+
+	t.Run("unusable results are rejected", func(t *testing.T) {
+		for _, wire := range []string{"", "20261231T090000;COUNT=99", "20261231T090000\r\nX-FOO:bar", "20261231T090000+0500", "20260230", "20261231T 90000"} {
+			t.Run(wire, func(t *testing.T) {
+				resolver := UntilResolver(func(UntilResolutionContext, ...any) (TemporalValue, error) {
+					return wireTemporal(wire), nil
+				})
+				got, err := resolve(resolver)
+				assert.Empty(t, got)
+				assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+				assert.ErrorIs(t, err, ErrInvalidValueType)
+				assert.ErrorIs(t, ValidateRecurrenceRuleContext("FREQ=DAILY;UNTIL=20261231T090000",
+					RecurrenceContext{DTStart: zonedStart}, resolver), ErrInvalidValueType)
+			})
+		}
+	})
+
+	t.Run("deliberately preserved nonstandard representations remain possible", func(t *testing.T) {
+		got, err := resolve(func(ctx UntilResolutionContext, _ ...any) (TemporalValue, error) {
+			assert.Equal(t, UntilFormUTCDateTime, ctx.ExpectedForm)
+			return ctx.OriginalUntil, nil // floating UNTIL kept despite the TZID DTSTART
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T090000", got)
+
+		got, err = resolve(PreserveUntil)
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T090000", got)
+
+		got, err = resolve(func(UntilResolutionContext, ...any) (TemporalValue, error) {
+			return &FloatingDateTime{Year: 2016, Month: 12, Day: 31, Hour: 23, Minute: 59, Second: 60}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20161231T235960", got)
+	})
+
+	t.Run("custom resolver takes precedence over the default rejection", func(t *testing.T) {
+		_, err := rule.StringForStart(zonedStart, WithOriginalUntil(floating))
+		assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+		got, err := resolve(ResolveUntilInLocation(ny))
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20261231T140000Z", got)
+	})
+
+	t.Run("typed nil inputs are rejected", func(t *testing.T) {
+		_, err := rule.StringForStart((*ZonedDateTime)(nil), WithOriginalUntil(floating))
+		assert.ErrorIs(t, err, ErrInvalidOpArg)
+		_, err = rule.StringForStart(zonedStart, WithOriginalUntil((*FloatingDateTime)(nil)))
+		assert.ErrorIs(t, err, ErrInvalidValueType)
+		_, err = ResolveRecurrenceUntil(rule, floating, RecurrenceContext{DTStart: (*UTCDateTime)(nil)})
+		assert.ErrorIs(t, err, ErrInvalidOpArg)
+	})
+
+	t.Run("legacy projection cannot tell floating from UTC", func(t *testing.T) {
+		floatRule, err := ParseRecurrenceRule("FREQ=DAILY;UNTIL=20261231T090000")
+		require.NoError(t, err)
+		utcRule, err := ParseRecurrenceRule("FREQ=DAILY;UNTIL=20261231T090000Z")
+		require.NoError(t, err)
+		assert.True(t, floatRule.Until.Equal(utcRule.Until))
+		assert.Equal(t, floatRule.UntilDateOnly, utcRule.UntilDateOnly)
+
+		// Without the original representation the mismatch is undetectable.
+		_, err = floatRule.StringForStart(zonedStart)
+		assert.NoError(t, err)
+		// With it, the same rule is rejected.
+		_, err = floatRule.StringForStart(zonedStart, WithOriginalUntil(floating))
+		assert.ErrorIs(t, err, ErrInvalidRecurrenceRule)
+	})
+}
+
+// wireTemporal supplies custom resolver output for wire validation tests.
+type wireTemporal string
+
+func (wireTemporal) ResolveTime(...any) (time.Time, error) { return time.Time{}, nil }
+func (wireTemporal) ValueType() ValueDataType              { return ValueDataTypeDateTime }
+func (v wireTemporal) String() string                      { return string(v) }
+
+func TestRecurrenceUntilContextRepresentations(t *testing.T) {
+	for _, raw := range []string{"FREQ=DAILY", "FREQ=DAILY;UNTIL=20261231"} {
+		for _, start := range []TemporalValue{nil, (*CivilDate)(nil), (*UTCDateTime)(nil)} {
+			assert.ErrorIs(t, ValidateRecurrenceRuleContext(raw, RecurrenceContext{DTStart: start}), ErrInvalidRecurrenceRule)
+		}
+	}
+
+	rule, until, err := ParseRecurrenceRuleWithTemporal("FREQ=DAILY;UNTIL=20261231")
+	require.NoError(t, err)
+	dateUntil := until.(CivilDate)
+	dateStart := CivilDate{Year: 2026, Month: 12, Day: 1}
+	for _, start := range []TemporalValue{dateStart, &dateStart} {
+		require.NoError(t, ValidateRecurrenceRuleContext(rule.String(), RecurrenceContext{DTStart: start}))
+		for _, original := range []TemporalValue{dateUntil, &dateUntil} {
+			got, err := rule.StringForStart(start, WithOriginalUntil(original))
+			require.NoError(t, err)
+			assert.Equal(t, rule.String(), got)
+		}
+	}
+
+	noUntil, err := ParseRecurrenceRule("FREQ=DAILY")
+	require.NoError(t, err)
+	for _, original := range []TemporalValue{nil, (*CivilDate)(nil)} {
+		got, err := noUntil.StringForStart(dateStart, WithOriginalUntil(original))
+		require.NoError(t, err)
+		assert.Equal(t, "FREQ=DAILY", got)
+	}
+	_, err = noUntil.StringForStart(dateStart, RecurrenceContext{DTStart: (*CivilDate)(nil)})
+	assert.ErrorIs(t, err, ErrInvalidOpArg)
+	_, err = noUntil.StringForStart(dateStart, ComponentStandard)
+	assert.ErrorIs(t, err, ErrInvalidValueType)
+}
+
 // TestFutureRecurrenceSpecification documents planned full recurrence-engine
 // semantics (RFC 5545 Erratum 4271, RFC 7529 SKIP, BYSETPOS, inclusive UNTIL,
 // and bounded queries on unbounded rules) without adding dummy production APIs.
@@ -975,9 +1226,11 @@ func TestFutureRecurrenceSpecification(t *testing.T) {
 	})
 
 	t.Run("complex BYSETPOS inclusive UNTIL and bounded query", func(t *testing.T) {
-		cal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VEVENT\r\nUID:bysetpos-until\r\nDTSTART:20250101T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;UNTIL=20250331T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		cal := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VEVENT\r\nUID:bysetpos-until\r\nDTSTART:20250131T090000Z\r\nDURATION:PT1H\r\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;UNTIL=20250331T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 		_ = cal
-		// Expected occurrences (inclusive UNTIL): 2025-01-31T09:00Z, 2025-02-28T09:00Z, 2025-03-31T09:00Z.
+		// DTSTART is the first matching occurrence (Friday 2025-01-31, the last weekday of
+		// January; RFC 5545 §3.8.5.3 includes DTSTART as the first instance).
+		// Expected occurrences (inclusive UNTIL, §3.3.10): 2025-01-31T09:00Z, 2025-02-28T09:00Z, 2025-03-31T09:00Z.
 		// Also unbounded rules (no COUNT/UNTIL) queried over [windowStart, windowEnd] must terminate
 		// after passing windowEnd without infinite iteration.
 		// Needs bounded native recurrence expander / occurrence iterator before enabling.

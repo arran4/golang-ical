@@ -618,7 +618,137 @@ func TestFutureCalendarRecurrenceSpecification(t *testing.T) {
 	t.Run("custom VTIMEZONE observance expansion", func(t *testing.T) {
 		calICS := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Spec//EN\r\nBEGIN:VTIMEZONE\r\nTZID:X-Custom-DST\r\nBEGIN:STANDARD\r\nDTSTART:20201101T020000\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nRRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20200308T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nRRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n"
 		_ = calICS
+		// At 2020-03-08 07:00:00Z, the offset changes from -05:00 to -04:00.
+		// At 2020-11-01 06:00:00Z, the offset changes from -04:00 to -05:00.
+		// Check the old offset one second before each instant and the new offset at it.
 		// Needs VTIMEZONE STANDARD/DAYLIGHT RRULE evaluation to build synthetic *time.Location rules.
 		t.Skip("Custom VTIMEZONE rule-based location synthesis not yet implemented in PR #170")
 	})
+}
+
+func TestEffectiveOccurrenceExclusionPrecedesPeriodConflicts(t *testing.T) {
+	cal, err := ParseCalendar(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+		"UID:excluded-periods\r\nDTSTART:20261202T090000Z\r\n" +
+		"RDATE;VALUE=PERIOD:20261202T090000Z/PT1H\r\n" +
+		"RDATE;VALUE=PERIOD:20261202T090000Z/PT2H\r\n" +
+		"EXDATE:20261202T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"))
+	require.NoError(t, err)
+	event := cal.Events()[0]
+	before := cal.Serialize()
+	point := time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)
+
+	during, err := event.IsDuring(point)
+	require.NoError(t, err)
+	assert.False(t, during)
+
+	during, err = event.IsDuring(point, OccurrenceConflictResolver(func(_, _ EventInterval) (EventInterval, error) {
+		t.Fatal("resolver called for an excluded occurrence")
+		return EventInterval{}, nil
+	}))
+	require.NoError(t, err)
+	assert.False(t, during)
+	assert.Equal(t, before, cal.Serialize())
+
+	event.SetProperty(ComponentPropertyRdate, "20261202T090000Z/PTbogus")
+	_, err = event.IsDuring(point)
+	assert.ErrorIs(t, err, ErrInvalidDuration)
+}
+
+func TestEffectiveOccurrenceReconcilesMultipleMovedPeriods(t *testing.T) {
+	cal, err := ParseCalendar(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" +
+		"UID:moved-periods\r\nDTSTART:20261202T090000Z\r\n" +
+		"RDATE;VALUE=PERIOD:20261202T090000Z/PT1H,20261202T090000Z/PT2H,20261202T090000Z/PT3H\r\n" +
+		"END:VEVENT\r\nEND:VCALENDAR\r\n"))
+	require.NoError(t, err)
+	event := cal.Events()[0]
+	start := time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC)
+	firstMove := EventInterval{Start: start.Add(time.Hour), End: start.Add(3 * time.Hour)}
+	finalMove := EventInterval{Start: start.Add(4 * time.Hour), End: start.Add(6 * time.Hour)}
+	calls := 0
+	resolver := OccurrenceConflictResolver(func(existing, incoming EventInterval) (EventInterval, error) {
+		calls++
+		switch calls {
+		case 1:
+			assert.Equal(t, EventInterval{Start: start, End: start.Add(time.Hour)}, existing)
+			assert.Equal(t, EventInterval{Start: start, End: start.Add(2 * time.Hour)}, incoming)
+			return firstMove, nil
+		case 2:
+			assert.Equal(t, firstMove, existing)
+			assert.Equal(t, EventInterval{Start: start, End: firstMove.End}, incoming)
+			return finalMove, nil
+		default:
+			t.Fatal("unexpected conflict callback")
+			return EventInterval{}, nil
+		}
+	})
+	point := finalMove.Start.Add(time.Minute)
+
+	check := func(wantDuring bool, wantCalls int) {
+		t.Helper()
+		before := cal.Serialize()
+		calls = 0
+		during, err := event.IsDuring(point, resolver)
+		require.NoError(t, err)
+		assert.Equal(t, wantDuring, during)
+		assert.Equal(t, wantCalls, calls)
+		assert.Equal(t, before, cal.Serialize())
+	}
+	check(true, 2)
+	event.SetProperty(ComponentPropertyExdate, "20261202T130000Z")
+	check(true, 2)
+	event.SetProperty(ComponentPropertyExdate, "20261202T090000Z")
+	check(false, 0)
+}
+
+func TestIntervalStrictRecurrenceDateOptionPrecedence(t *testing.T) {
+	fallback := time.FixedZone("fallback", 2*3600)
+	mapped := time.FixedZone("mapped", 3*3600)
+	mapper := TimezoneMapper(func(id string) *time.Location {
+		if id == "Test/Zone" {
+			return mapped
+		}
+		return nil
+	})
+	cal, err := ParseCalendarWithOptions(strings.NewReader("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"+
+		"UID:interval-strict\r\nDTSTART;TZID=Test/Zone:20261202T090000Z\r\nDURATION:PT1H\r\n"+
+		"RDATE:20261203T090000\r\nRDATE;TZID=Test/Zone:20261204T090000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"),
+		WithFallbackLocation(fallback), WithTimezoneMapper(mapper))
+	require.NoError(t, err)
+	event := cal.Events()[0]
+	base := time.Date(2026, 12, 2, 9, 30, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		ops  []any
+		err  error
+	}{
+		{"final false", []any{StrictRecurrenceDates(true), StrictRecurrenceDates(false)}, nil},
+		{"final true", []any{StrictRecurrenceDates(false), StrictRecurrenceDates(true)}, ErrTimeValueMatchedButNotSupported},
+		{"explicit false", []any{StrictTemporalOption(false), StrictRecurrenceDates(true)}, nil},
+		{"explicit true", []any{StrictTemporalOption(true), StrictRecurrenceDates(true), StrictRecurrenceDates(false)}, ErrTimeValueMatchedButNotSupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := event.Interval(tc.ops...)
+			assert.ErrorIs(t, err, tc.err)
+			during, err := event.IsDuring(base, tc.ops...)
+			assert.ErrorIs(t, err, tc.err)
+			assert.Equal(t, tc.err == nil, during)
+		})
+	}
+
+	ops := []any{StrictTemporalOption(false), StrictRecurrenceDates(true)}
+	assertDuring := func(day int, loc *time.Location, ops ...any) {
+		t.Helper()
+		during, err := event.IsDuring(time.Date(2026, 12, day, 9, 30, 0, 0, loc), ops...)
+		require.NoError(t, err)
+		assert.True(t, during)
+	}
+	assertDuring(3, fallback, ops...)
+	assertDuring(4, mapped, ops...)
+	overrideMapper := TimezoneMapper(func(string) *time.Location { return time.UTC })
+	assertDuring(3, time.UTC, append(ops, WithFallbackLocation(time.UTC))...)
+	assertDuring(4, time.UTC, append(ops, overrideMapper)...)
+
+	event.SetProperty(ComponentPropertyRdate, "20261203T090000/PT1H")
+	_, err = event.IsDuring(base, ops...)
+	assert.ErrorIs(t, err, ErrInvalidValueType)
 }

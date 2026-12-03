@@ -52,7 +52,9 @@ func FuzzParseDuration(f *testing.F) {
 func FuzzParseRecurrenceRule(f *testing.F) {
 	f.Add("FREQ=DAILY;INTERVAL=2;UNTIL=20251231T235959Z")
 	f.Add("FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20260301T100000")
+	f.Add("RSCALE=HEBREW;FREQ=YEARLY;BYYEARDAY=385")
 	f.Fuzz(func(t *testing.T, raw string) {
+		_ = ValidateRecurrenceRuleString(raw)
 		r, err := ParseRecurrenceRule(raw)
 		if err == nil && r != nil {
 			_ = r.String()

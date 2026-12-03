@@ -59,9 +59,6 @@ func parseIntervalOptions(ops ...any) (intervalOptions, error) {
 			cfg.baseOnly = bool(v)
 		case StrictRecurrenceDates:
 			cfg.strictRecurrenceDates = bool(v)
-			if cfg.strictRecurrenceDates {
-				cfg.temporalOps = append(cfg.temporalOps, StrictTemporalOption(true))
-			}
 		case RecurrenceEvaluator:
 			cfg.evaluator = v
 		case func(*VEvent, time.Time, ...any) (bool, error):
@@ -73,6 +70,11 @@ func parseIntervalOptions(ops ...any) (intervalOptions, error) {
 		default:
 			cfg.temporalOps = append(cfg.temporalOps, op)
 		}
+	}
+	if cfg.strictRecurrenceDates {
+		// Derived from the final StrictRecurrenceDates policy; placed before
+		// caller-supplied temporal options so explicit ones take precedence.
+		cfg.temporalOps = append([]any{StrictTemporalOption(true)}, cfg.temporalOps...)
 	}
 	if _, err := parseTemporalOptions(cfg.temporalOps...); err != nil {
 		return cfg, err
@@ -344,6 +346,14 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 		return nil, err
 	}
 
+	// Exclusions are matched against original occurrence identity before any
+	// declaration conflicts are reconciled: an excluded occurrence never needs
+	// conflict resolution. Conflicting source declarations remain stored as-is.
+	excludedSet, err := buildExclusions(exVals)
+	if err != nil {
+		return nil, err
+	}
+
 	candidates := make([]resolvedOccurrence, 0, 1+len(rVals))
 	candidates = append(candidates, resolvedOccurrence{
 		identity: newOccurrenceIdentity(startTV, base.Start),
@@ -410,6 +420,10 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 			explicitPeriod: isPeriod,
 		}
 
+		if isOccurrenceExcluded(incoming.identity, excludedSet) {
+			continue
+		}
+
 		mergedIdx := -1
 		for i := range candidates {
 			if candidates[i].identity.equal(incoming.identity) {
@@ -433,7 +447,7 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 		case !incoming.explicitPeriod:
 			// Duplicate non-PERIOD start collapses cleanly; explicit PERIOD
 			// takes precedence over inherited event duration (RFC 5545 §3.8.5.3).
-		case existing.interval.End.Equal(incoming.interval.End) && existing.interval.AllDay == incoming.interval.AllDay:
+		case equalEventInterval(existing.interval, incoming.interval):
 			// Identical duplicate explicit PERIOD collapses cleanly.
 		default:
 			if cfg.conflictResolver != nil {
@@ -451,11 +465,6 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 		}
 	}
 
-	excludedSet, err := buildExclusions(exVals)
-	if err != nil {
-		return nil, err
-	}
-
 	active := make([]resolvedOccurrence, 0, len(candidates))
 	for _, occ := range candidates {
 		if isOccurrenceExcluded(occ.identity, excludedSet) {
@@ -464,6 +473,11 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 		active = append(active, occ)
 	}
 	return active, nil
+}
+
+// equalEventInterval compares complete effective intervals, not only their ends.
+func equalEventInterval(a, b EventInterval) bool {
+	return a.Start.Equal(b.Start) && a.End.Equal(b.End) && a.AllDay == b.AllDay
 }
 
 func buildExclusions(exVals []RecurrenceDateValue) ([]occurrenceIdentity, error) {

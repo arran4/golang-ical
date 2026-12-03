@@ -148,7 +148,9 @@ func parseRecurrenceDateOptions(ops ...any) (recurrenceDateOptions, error) {
 		}
 	}
 	if cfg.strict {
-		cfg.temporalOps = append(cfg.temporalOps, StrictTemporalOption(true))
+		// Derived strictness is a default: it precedes caller-supplied temporal
+		// options so an explicit StrictTemporalOption always wins.
+		cfg.temporalOps = append([]any{StrictTemporalOption(true)}, cfg.temporalOps...)
 	}
 	if _, err := parseTemporalOptions(cfg.temporalOps...); err != nil {
 		return cfg, err
