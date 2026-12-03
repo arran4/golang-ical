@@ -12,6 +12,7 @@ func main() {
 	cal.SetProductId("-//Example Corp//Recurring Event//EN")
 
 	e := cal.AddEvent("weekly-meeting@example.com")
+	e.SetDtStampTime(time.Now())
 	e.SetSummary("Weekly Meeting")
 	e.SetDescription("Discuss project progress")
 	e.SetStartAt(time.Date(2024, 6, 3, 9, 0, 0, 0, time.UTC))
@@ -28,5 +29,5 @@ func main() {
 	)
 	e.AddAttachmentURL("https://example.com/agenda.pdf", "application/pdf")
 
-	fmt.Print(cal.Serialize())
+	fmt.Print(cal.Serialize(ics.WithNewLineWindows))
 }
