@@ -425,4 +425,75 @@ e.SetProperty(ics.ComponentPropertyDtEnd, "20240611T100000", ics.WithTZID("Ameri
 
 ## Example programs
 
-More complete programs can be found in the `examples` directory.
+More complete programs can be found in the `examples` directory and runnable Go examples in [example_test.go](example_test.go).
+
+## Consolidated Features & Options Guide
+
+### Configurable Timezone Fallback & Typed Temporal Values
+
+By default, floating `DATE-TIME` (`20240601T090000`) and civil `DATE` (`20240601`) values fall back to `time.Local` when resolved to `time.Time`. You can override that fallback at parse time, calendar/component level, or per getter call without mutating the underlying property:
+
+```go
+ny, _ := time.LoadLocation("America/New_York")
+cal, err := ics.ParseCalendarWithOptions(r, ics.WithFallbackLocation(ny))
+start, err := event.GetStartAt()                         // uses America/New_York for floating/DATE
+startUTC, err := event.GetStartAtWithOptions(time.UTC)   // per-call override
+
+// Inspect native RFC 5545 temporal kind (CivilDate, FloatingDateTime, UTCDateTime, ZonedDateTime):
+tv, err := event.GetTemporalProperty(ics.ComponentPropertyDtStart)
+```
+
+Use `SetStartAtInLocation`, `SetEndAtInLocation`, `SetDueAtInLocation`, `SetStartAtFloating`, `SetEndAtFloating`, and `SetDueAtFloating` when you want explicit `TZID` or floating output instead of the legacy UTC setters.
+
+### RFC 5545 `DURATION`, `EventInterval`, and `IsDuring`
+
+Evaluate event intervals and occupancy using RFC 5545 §3.6.1 half-open `[Start, End)` semantics:
+
+```go
+dur, err := ics.ParseDuration("P1DT2H")
+event.SetDurationValue(dur) // non-mutating on error; use ics.WithReplaceEnd(true) if DTEND is present
+
+interval, err := event.Interval()
+active, err := event.IsDuring(pointInTime)
+activeBaseOnly, err := event.IsDuring(pointInTime, ics.BaseOccurrenceOnly(true))
+```
+
+`IsDuring` evaluates base intervals (`Level 1`), `RDATE`/`EXDATE` including `PERIOD` overrides (`Level 2`), and returns `ErrRecurrenceEvaluationUnsupported` when `RRULE`/`EXRULE` are present unless `BaseOccurrenceOnly(true)` or a custom `RecurrenceEvaluator` is supplied (`Level 3`).
+
+### `RDATE` / `EXDATE` `PERIOD` Values
+
+Access structured `RDATE` and `EXDATE` entries (`DateOccurrence`, `DateTimeOccurrence`, `ExplicitPeriod`, `DurationPeriod`) via `GetRDateValues` / `GetExDateValues`, while `GetRDates()` / `GetExDates()` continue returning start times cleanly even for malformed `PERIOD` tails.
+
+### Unknown Property & Component Policies and Post-Component Properties
+
+Calendar-level properties appearing after components are parsed cleanly. Customize handling with:
+
+- `ics.WithUnknownPropertyHandler` / `ics.AcceptKnownCalendarPropertyHandler` / `ics.StrictUnknownCalendarPropertyHandler`
+- `ics.WithUnknownComponentPropertyHandler` / `ics.SkipUnknownComponentPropertyHandler` / `ics.StrictUnknownComponentPropertyHandler`
+- `ics.WithUnknownComponentHandler` / `ics.SkipUnknownComponentHandler` / `ics.StrictUnknownComponentHandler`
+
+### Case-Insensitive Identifiers & `VALUE` Resolution
+
+Property names, parameter names, `VALUE` data types, `RRULE` tokens, and `PERIOD` identifiers are matched ASCII case-insensitively while preserving original casing for round-trips. Use `BaseProperty.ResolveValueType` for custom ambiguity policies.
+
+### Control-Character Policies, RFC 6868 Parameters, and Standards Serialization
+
+Default `ToText` and `Serialize` preserve existing byte behavior for backward compatibility. Opt into stricter RFC 5545 / RFC 6868 output per call:
+
+```go
+// Standards bundle: CRLF line endings, StripInvalidChars, CR/CRLF -> \n, and RFC 6868 parameters (^n, ^^, ^')
+out := cal.Serialize(ics.WithStandardsSerialization())
+
+// Or configure policies individually:
+escaped, err := ics.ToTextWithOptions(rawText,
+    ics.WithInvalidCharHandler(ics.StripInvalidChars), // or RejectInvalidChars / ReplaceInvalidChars("?")
+    ics.WithNormalizeLineBreaks(true),
+)
+
+// Parse & round-trip RFC 6868 parameters:
+cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
+```
+
+### Recurrence `UNTIL` Serialization
+
+`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`) and `UntilFloating` (`YYYYMMDDTHHMMSS`). Use `RecurrenceRule.StringForStart(startTemporalValue)` to validate RFC 5545 §3.3.10 / Erratum 4414 agreement against `DTSTART`.
