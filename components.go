@@ -105,10 +105,8 @@ func (cb *ComponentBase) serializeThis(writer io.Writer, componentType Component
 	return err
 }
 
-// NewComponent creates a minimal component with the required UID property.
-// RFC 5545 section 3.8.4.7 states that the UID uniquely identifies the
-// component.  Callers typically embed the returned ComponentBase into a
-// specific component struct.
+// NewComponent initializes component storage with the supplied UID.
+// It does not add DTSTAMP or otherwise guarantee a valid RFC 5545 component.
 func NewComponent(uniqueId string) ComponentBase {
 	return ComponentBase{
 		Properties: []IANAProperty{
@@ -117,8 +115,8 @@ func NewComponent(uniqueId string) ComponentBase {
 	}
 }
 
-// GetProperty returns the first match for the particular property you're after. Please consider using:
-// ComponentProperty.Required to determine if GetProperty or GetProperties is more appropriate.
+// GetProperty returns the first exact token match, or nil. Use GetProperties
+// for repeated properties. ComponentProperty cardinality helpers are incomplete.
 func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAProperty {
 	for i := range cb.Properties {
 		if cb.Properties[i].IANAToken == string(componentProperty) {
@@ -128,8 +126,8 @@ func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAP
 	return nil
 }
 
-// GetProperties returns all matches for the particular property you're after. Please consider using:
-// ComponentProperty.Singular/ComponentProperty.Multiple to determine if GetProperty or GetProperties is more appropriate.
+// GetProperties returns all exact token matches in storage order.
+// ComponentProperty.Singular and Multiple describe a subset of RFC rules.
 func (cb *ComponentBase) GetProperties(componentProperty ComponentProperty) []*IANAProperty {
 	var result []*IANAProperty
 	for i := range cb.Properties {
@@ -289,11 +287,9 @@ func (cb *ComponentBase) SetAllDayEndAt(t time.Time, params ...PropertyParameter
 	)
 }
 
-// SetDuration updates the duration of an event without explicitly setting the
-// DURATION property.  RFC 5545 section 3.3.6 states "The DURATION value type
-// expresses a period of time."  This helper adjusts DTSTART or DTEND so the
-// resulting period equals d.  If both a start and end are present, one is
-// modified to satisfy the requested duration.
+// SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
+// DTSTART using DTEND. It does not write DURATION. An error is returned when
+// neither boundary can be read. Use explicit properties for RFC 5545 DURATION.
 func (cb *ComponentBase) SetDuration(d time.Duration) error {
 	startProp := cb.GetProperty(ComponentPropertyDtStart)
 	if startProp != nil {
@@ -557,8 +553,8 @@ func (cb *ComponentBase) SetOrganizer(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyOrganizer, s, params...)
 }
 
-// SetColor stores the non-standard COLOR property which many clients
-// use to style calendar entries.
+// SetColor stores the COLOR property (RFC 7986 section 5.9). Use a CSS3
+// colour name for standard interoperability; the setter does not validate it.
 func (cb *ComponentBase) SetColor(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyColor, s, params...)
 }
@@ -635,8 +631,8 @@ func (cb *ComponentBase) AddComment(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyComment, s, params...)
 }
 
-// AddCategory adds a CATEGORIES property which can be repeated to
-// classify the component (RFC 5545 section 3.8.1.2).
+// AddCategory adds a single category, escaping any literal commas. CATEGORIES
+// may be repeated (RFC 5545 section 3.8.1.2).
 func (cb *ComponentBase) AddCategory(s string, params ...PropertyParameter) {
 	cb.AddProperty(ComponentPropertyCategories, ToText(s), params...)
 }
@@ -883,10 +879,8 @@ func (todo *VTodo) SetResources(r string, params ...PropertyParameter) {
 	todo.setResources(r, params...)
 }
 
-// SetDuration updates the duration of an event.
-// This function mirrors SetDuration on ComponentBase.  It adjusts DTSTART or
-// DUE so that the task spans the requested duration as defined by RFC 5545
-// section 3.3.6 without adding a DURATION property.
+// SetDuration adjusts DUE from DTSTART, or DTSTART from DUE, on a VTODO.
+// It does not write DURATION and returns an error if neither boundary is usable.
 func (todo *VTodo) SetDuration(d time.Duration) error {
 	t, err := todo.GetStartAt()
 	if err == nil {
@@ -1106,7 +1100,8 @@ func (c *VAlarm) SerializeTo(w io.Writer, serialConfig *SerializationConfigurati
 }
 
 // NewAlarm creates a new VALARM component.
-// Note: The string parameter is unused as VALARM components do not have a UID property per RFC 5545.
+// The string parameter is unused. RFC 5545 did not define UID for VALARM;
+// RFC 9074 permits alarm UIDs, which this constructor does not set.
 func NewAlarm(_ string) *VAlarm {
 	e := &VAlarm{}
 	return e

@@ -12,6 +12,7 @@ func main() {
 	cal.SetProductId("-//Example Corp//Alarm Example//EN")
 
 	e := cal.AddEvent("dentist@example.com")
+	e.SetDtStampTime(time.Now())
 	e.SetSummary("Dentist Appointment")
 	e.SetStartAt(time.Date(2024, 6, 10, 15, 30, 0, 0, time.UTC))
 	e.SetEndAt(time.Date(2024, 6, 10, 16, 0, 0, 0, time.UTC))
@@ -21,5 +22,5 @@ func main() {
 	alarm.SetDescription("Time for your appointment")
 	alarm.SetTrigger("-PT15M")
 
-	fmt.Print(cal.Serialize())
+	fmt.Print(cal.Serialize(ics.WithNewLineWindows))
 }

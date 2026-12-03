@@ -342,17 +342,19 @@ func init() {
 // specification.
 type ContentLine string
 
-// PropertyParser is an optional replacement parser for malformed content lines.
+// PropertyParser replaces the default parser for all content lines.
 // It receives the raw content line and can either recover, skip, or abort.
 type PropertyParser func(rawLine ContentLine) (*BaseProperty, error)
 
-// ParseProperty parses a single RFC 5545 content line using strict parsing rules.
+// ParseProperty parses one unfolded content line using the default parser.
+// It checks syntax but is not a complete RFC 5545 validator.
 //
 // A content line has the form:
 //
 //	name *(";" param) ":" value CRLF
 //
-// Unknown properties and parameters are preserved in the returned BaseProperty.
+// Pass the line without the CRLF terminator. Unknown property and parameter
+// names are retained, but parsed values may be decoded.
 func ParseProperty(contentLine ContentLine) (*BaseProperty, error) {
 	return parseProperty(contentLine)
 }
@@ -489,12 +491,9 @@ func parsePropertyParam(r *BaseProperty, contentLine string, p int) (*BaseProper
 	}
 }
 
-// parsePropertyParamValue parses a single parameter value starting at position
-// p according to the quoting rules defined in RFC 5545 section 3.2.  Parameter
-// values may be surrounded by double quotes and use backslash escapes for
-// special characters.  The quoted-string grammar from the specification is
-// included below for reference.
-// See https://www.rfc-editor.org/rfc/rfc5545#section-3.2
+// parsePropertyParamValue parses a parameter value using the current quoting
+// and legacy backslash handling. RFC 5545 section 3.2 defines the parameter
+// grammar; RFC 6868 defines caret encoding, which is not implemented here.
 func parsePropertyParamValue(s string, p int) (string, int, error) {
 	/*
 	   quoted-string = DQUOTE *QSAFE-CHAR DQUOTE
@@ -593,12 +592,10 @@ var textEscaper = strings.NewReplacer(
 	`,`, `\,`,
 )
 
-// ToText escapes a string for use as a TEXT property value.  The escaping rules
-// follow RFC 5545 section 3.3.11 which states:
-// "The BACKSLASH character ("\\"), the SEMICOLON character (";"), the COMMA
-// character (","), and the NEWLINE character (either CRLF or LF) need to be
-// escaped with a preceding BACKSLASH character."  This helper performs that
-// transformation.
+// ToText escapes backslash, semicolon, comma and LF for TEXT values.
+// RFC 5545 section 3.3.11 also specifies escaped CRLF; this implementation
+// does not normalize CR or CRLF. Use ordinary unescaped text with scalar TEXT
+// setters; category/resource list values have separate handling.
 func ToText(s string) string {
 	return textEscaper.Replace(s)
 }
@@ -611,8 +608,8 @@ var textUnescaper = strings.NewReplacer(
 	`\,`, `,`,
 )
 
-// FromText reverses the escaping described in RFC 5545 section 3.3.11,
-// converting the encoded sequences back to their original characters.
+// FromText decodes backslash, comma, semicolon and newline escapes (including
+// uppercase N) in TEXT values. Unrecognized escape sequences are left unchanged.
 func FromText(s string) string {
 	return textUnescaper.Replace(s)
 }

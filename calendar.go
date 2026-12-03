@@ -52,20 +52,21 @@ const (
 //	e.SetProperty(ComponentPropertyDtEnd, "20240601T130000Z")
 //
 // Using the constants ensures the property names are spelled correctly and
-// allows static checking by the compiler.
+// provides the expected Go type; it does not validate placement or value.
 type ComponentProperty Property
 
 const (
 	// ComponentPropertyUniqueId maps to the UID property (RFC 5545 section 3.8.4.7).
 	// Every VEVENT or VTODO must include exactly one UID so calendar clients can
 	// track the item across updates.
-	// There is no dedicated helper for this property.
+	// AddEvent and AddTodo populate UID from the ID argument; Id reads it.
 	// Example without the helper:
 	//
 	//     e.SetProperty(ComponentPropertyUniqueId, "19960901T130000Z-123401@example.com")
 	ComponentPropertyUniqueId = ComponentProperty(PropertyUid) // TEXT
 	// ComponentPropertyDtstamp maps to the DTSTAMP property (section 3.8.7.2).
-	// DTSTAMP records when the component was created.
+	// DTSTAMP records scheduling-message creation when METHOD is present, or
+	// component revision time otherwise. CREATED records original creation.
 	// Example using the helper:
 	//
 	//     e.SetDtStampTime(time.Now())
@@ -138,14 +139,15 @@ const (
 	//
 	//     e.SetProperty(ComponentPropertyClass, string(ClassificationPublic))
 	ComponentPropertyClass = ComponentProperty(PropertyClass) // TEXT
-	// ComponentPropertyColor maps to COLOR (non-standard but common extension).
+	// ComponentPropertyColor maps to COLOR (RFC 7986 section 5.9).
+	// Standard values are CSS3 named colours; the setter does not validate them.
 	// Example using the helper:
 	//
-	//     e.SetColor("#FF0000")
+	//     e.SetColor("red")
 	//
 	// Example without the helper:
 	//
-	//     e.SetProperty(ComponentPropertyColor, "#FF0000")
+	//     e.SetProperty(ComponentPropertyColor, "red")
 	ComponentPropertyColor = ComponentProperty(PropertyColor) // TEXT
 	// ComponentPropertyCreated maps to CREATED (RFC 5545 section 3.8.7.1).
 	// Example using the helper:
@@ -211,7 +213,8 @@ const (
 	// There is no dedicated helper for this property.
 	// Example without the helper:
 	//
-	//     e.SetProperty(ComponentPropertyFreebusy, "20240601T120000Z/20240601T130000Z")
+	//     fb := NewBusy("id")
+	//     fb.AddProperty(ComponentPropertyFreebusy, "20240601T120000Z/20240601T130000Z")
 	ComponentPropertyFreebusy = ComponentProperty(PropertyFreebusy)
 	// ComponentPropertyLastModified maps to LAST-MODIFIED (section 3.8.7.3).
 	// Example using the helper:
@@ -399,17 +402,20 @@ const (
 	//
 	//     e.SetProperty(ComponentPropertyRelatedTo, "19960901T130000Z-123401@example.com")
 	ComponentPropertyRelatedTo = ComponentProperty(PropertyRelatedTo)
-	// ComponentPropertyMethod maps to METHOD (section 3.7.2).
+	// ComponentPropertyMethod names METHOD (RFC 5545 section 3.7.2).
+	// METHOD belongs on VCALENDAR, not an individual component.
 	// Example using the helper:
 	//
 	//     cal.SetMethod(MethodPublish)
 	//
 	// Example without the helper:
 	//
-	//     cal.SetProperty(PropertyMethod, string(MethodPublish))
+	//     cal.CalendarProperties = append(cal.CalendarProperties, CalendarProperty{
+	//         BaseProperty: BaseProperty{IANAToken: string(PropertyMethod), Value: string(MethodPublish)},
+	//     })
 	ComponentPropertyMethod = ComponentProperty(PropertyMethod)
 	// ComponentPropertyRecurrenceId maps to RECURRENCE-ID (section 3.8.4.4).
-	// There is no dedicated helper for this property.
+	// There is no dedicated setter for this property.
 	// Example using the getter helper:
 	//
 	//     recID, err := e.GetRecurrenceID()
@@ -419,9 +425,11 @@ const (
 	//     e.SetProperty(ComponentPropertyRecurrenceId, "20240608T120000Z")
 	ComponentPropertyRecurrenceId = ComponentProperty(PropertyRecurrenceId)
 	// ComponentPropertyDuration maps to DURATION (section 3.8.2.5).
+	// SetDuration adjusts date-time boundaries; it does not set DURATION.
+	// Use the direct example to encode DURATION instead of DTEND or DUE.
 	// Example using the helper:
 	//
-	//     e.SetDuration(time.Hour)
+	//     err := e.SetDuration(time.Hour)
 	//
 	// Example without the helper:
 	//
@@ -433,11 +441,9 @@ const (
 	//
 	//     e.SetProperty(ComponentPropertyContact, "mailto:hr@example.com")
 	ComponentPropertyContact = ComponentProperty(PropertyContact)
-	// ComponentPropertyRequestStatus maps to REQUEST-STATUS (section 3.8.8.3).
-	// There is no dedicated helper for this property.
-	// Example without the helper:
-	//
-	//     e.SetProperty(ComponentPropertyRequestStatus, "2.0;Success")
+	// ComponentPropertyRequestStatus maps to REQUEST-STATUS (RFC 5545 section 3.8.8.3).
+	// Its fields are separated by semicolons. The current generic TEXT serializer
+	// escapes semicolons, so structured serialization remains to be implemented.
 	ComponentPropertyRequestStatus = ComponentProperty(PropertyRequestStatus)
 	// ComponentPropertyRDate is kept for backward compatibility and is
 	// equivalent to ComponentPropertyRdate.
@@ -450,7 +456,8 @@ const (
 
 // Required reports whether the property is mandatory for the given component
 // type according to the tables in RFC 5545 section 3.6.  The implementation
-// currently handles a subset of properties based on common usage.
+// currently handles a subset of VEVENT properties. A false result does not
+// establish invalidity; the rules are incomplete and do not cover extensions.
 func (cp ComponentProperty) Required(c Component) bool {
 	// https://www.rfc-editor.org/rfc/rfc5545#section-3.6.1
 	switch cp {
@@ -547,12 +554,13 @@ func (cp ComponentProperty) Multiple(c Component) bool {
 }
 
 func ComponentPropertyExtended(s string) ComponentProperty {
-	return ComponentProperty("X-" + strings.TrimPrefix("X-", s))
+	return ComponentProperty("X-" + strings.TrimPrefix(s, "X-"))
 }
 
-// Property enumerates the iCalendar property names defined primarily in RFC 5545
-// section 3.8. Use the constants below together with SetProperty, GetProperty
-// and the dedicated convenience methods where they exist.
+// Property enumerates iCalendar property names, including RFC 5545 sections
+// 3.7 and 3.8 and extensions. ComponentBase methods take ComponentProperty;
+// convert a Property explicitly when no matching ComponentProperty exists.
+// Calendar-level setters or CalendarProperties are used on Calendar.
 type Property string
 
 const (
@@ -564,7 +572,10 @@ const (
 	//
 	// Example without the helper:
 	//
-	//     cal.SetProperty(PropertyCalscale, "GREGORIAN")
+	//     p := CalendarProperty{BaseProperty: BaseProperty{
+	//         IANAToken: string(PropertyCalscale), Value: "GREGORIAN",
+	//     }}
+	//     // Append p only if the calendar does not already contain this property.
 	PropertyCalscale Property = "CALSCALE" // TEXT
 	// PropertyMethod corresponds to METHOD (section 3.7.2).
 	// Example using the helper:
@@ -574,7 +585,9 @@ const (
 	//
 	// Example without the helper:
 	//
-	//     cal.SetProperty(PropertyMethod, string(MethodPublish))
+	//     cal.CalendarProperties = append(cal.CalendarProperties, CalendarProperty{
+	//         BaseProperty: BaseProperty{IANAToken: string(PropertyMethod), Value: string(MethodPublish)},
+	//     })
 	PropertyMethod Property = "METHOD" // TEXT
 	// PropertyProductId corresponds to PRODID (section 3.7.3).
 	// Example using the helper:
@@ -584,7 +597,10 @@ const (
 	//
 	// Example without the helper:
 	//
-	//     cal.SetProperty(PropertyProductId, "-//Example Corp//Calendar")
+	//     p := CalendarProperty{BaseProperty: BaseProperty{
+	//         IANAToken: string(PropertyProductId), Value: "-//Example Corp//Calendar",
+	//     }}
+	//     // Append p only if the calendar does not already contain this property.
 	PropertyProductId Property = "PRODID" // TEXT
 	// PropertyVersion corresponds to VERSION (section 3.7.4).
 	// Example using the helper:
@@ -594,7 +610,10 @@ const (
 	//
 	// Example without the helper:
 	//
-	//     cal.SetProperty(PropertyVersion, "2.0")
+	//     p := CalendarProperty{BaseProperty: BaseProperty{
+	//         IANAToken: string(PropertyVersion), Value: "2.0",
+	//     }}
+	//     // Append p only if the calendar does not already contain this property.
 	PropertyVersion Property = "VERSION" // TEXT
 	// PropertyXPublishedTTL is a common extension used to signal how long
 	// the calendar data may be cached.
@@ -605,7 +624,7 @@ const (
 	//
 	PropertyXPublishedTTL Property = "X-PUBLISHED-TTL"
 	// PropertyRefreshInterval indicates how often clients should refresh the
-	// calendar (section 3.7.4.3 of RFC 7986).
+	// calendar (RFC 7986 section 5.7).
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -633,11 +652,11 @@ const (
 	//     e.SetClass(ClassificationPublic)
 	//
 	PropertyClass Property = "CLASS" // TEXT
-	// PropertyColor is a common extension for calendar color.
+	// PropertyColor is a CSS3 named colour (RFC 7986 section 5.9).
 	// Example:
 	//
 	//     cal := NewCalendar()
-	//     cal.SetColor("#00AA00")
+	//     cal.SetColor("green")
 	//
 	PropertyColor Property = "COLOR" // TEXT
 	// PropertyComment corresponds to COMMENT (section 3.8.1.4).
@@ -752,7 +771,8 @@ const (
 	//     start, err := e.GetStartAt()
 	//
 	PropertyDtstart Property = "DTSTART"
-	// PropertyDuration specifies the duration of the event (section 3.8.2.5).
+	// PropertyDuration specifies duration (section 3.8.2.5). Do not combine
+	// event DURATION with DTEND, or task DURATION with DUE.
 	// Example:
 	//
 	//     e := NewEvent("id")
@@ -762,8 +782,8 @@ const (
 	// PropertyFreebusy conveys free/busy time information (section 3.8.2.6).
 	// Example:
 	//
-	//     fb := NewFreeBusy("id")
-	//     fb.SetProperty(PropertyFreebusy, "20240601T120000Z/20240601T130000Z")
+	//     fb := NewBusy("id")
+	//     fb.AddProperty(ComponentPropertyFreebusy, "20240601T120000Z/20240601T130000Z")
 	//
 	PropertyFreebusy Property = "FREEBUSY"
 	// PropertyTransp corresponds to TRANSP (section 3.8.2.7).
@@ -777,14 +797,15 @@ const (
 	// Example:
 	//
 	//     tz := NewTimezone("America/New_York")
-	//     tz.SetProperty(PropertyTzid, "America/New_York")
+	//     tz.SetProperty(ComponentPropertyTzid, "America/New_York")
 	//
 	PropertyTzid Property = "TZID" // TEXT
 	// PropertyTzname gives the customary name for a timezone (section 3.8.3.2).
 	// Example:
 	//
 	//     tz := NewTimezone("America/New_York")
-	//     tz.SetProperty(PropertyTzname, "EST")
+	//     std := tz.AddStandard()
+	//     std.SetProperty(ComponentProperty(PropertyTzname), "EST")
 	//
 	PropertyTzname Property = "TZNAME" // TEXT
 	// PropertyTzoffsetfrom specifies the offset before a transition
@@ -797,7 +818,7 @@ const (
 	// Example:
 	//
 	//     tz := NewTimezone("America/New_York")
-	//     tz.SetProperty(PropertyTzurl, "https://tz.example.com/nyc")
+	//     tz.SetProperty(ComponentProperty(PropertyTzurl), "https://tz.example.com/nyc")
 	//
 	PropertyTzurl Property = "TZURL"
 	// PropertyAttendee lists a participant (section 3.8.4.1).
@@ -811,14 +832,14 @@ const (
 	// Example:
 	//
 	//     e := NewEvent("id")
-	//     e.SetProperty(PropertyContact, "mailto:hr@example.com")
+	//     e.SetProperty(ComponentProperty(PropertyContact), "mailto:hr@example.com")
 	//
 	PropertyContact Property = "CONTACT" // TEXT
 	// PropertyOrganizer gives the organizer's address (section 3.8.4.3).
 	// Example without helper:
 	//
 	//     e := NewEvent("id")
-	//     e.SetProperty(PropertyOrganizer, "mailto:boss@example.com")
+	//     e.SetProperty(ComponentProperty(PropertyOrganizer), "mailto:boss@example.com")
 	//
 	// The SetOrganizer helper automatically prefixes the value with "mailto:"
 	// when needed:
@@ -829,7 +850,7 @@ const (
 	// Example:
 	//
 	//     e := NewEvent("id")
-	//     e.SetProperty(PropertyRecurrenceId, "20240608T120000Z")
+	//     e.SetProperty(ComponentProperty(PropertyRecurrenceId), "20240608T120000Z")
 	//
 	// Example using the getter helper:
 	//
@@ -840,7 +861,7 @@ const (
 	// Example:
 	//
 	//     e := NewEvent("id")
-	//     e.SetProperty(PropertyRelatedTo, "19960901T130000Z-123401@example.com")
+	//     e.SetProperty(ComponentProperty(PropertyRelatedTo), "19960901T130000Z-123401@example.com")
 	//
 	PropertyRelatedTo Property = "RELATED-TO" // TEXT
 	// PropertyUrl provides a link to additional information (section 3.8.4.6).
@@ -854,7 +875,7 @@ const (
 	// Example:
 	//
 	//     e := NewEvent("19960901T130000Z-123401@example.com")
-	//     e.SetProperty(PropertyUid, "19960901T130000Z-123401@example.com")
+	//     e.SetProperty(ComponentProperty(PropertyUid), "19960901T130000Z-123401@example.com")
 	//
 	PropertyUid Property = "UID" // TEXT
 	// PropertyExdate excludes a recurrence date (section 3.8.5.1).
@@ -905,12 +926,12 @@ const (
 	// PropertyAction corresponds to ACTION (section 3.8.6.1).
 	// Example:
 	//
-	//     alarm := NewAlarm()
+	//     alarm := NewAlarm("")
 	//     alarm.SetAction(ActionDisplay)
 	//
 	// Example without the helper:
 	//
-	//     alarm.SetProperty(PropertyAction, string(ActionDisplay))
+	//     alarm.SetProperty(ComponentProperty(PropertyAction), string(ActionDisplay))
 	//
 	PropertyAction Property = "ACTION" // TEXT
 	// PropertyRepeat indicates how often to repeat an alarm (section 3.8.6.2).
@@ -918,12 +939,12 @@ const (
 	// PropertyTrigger defines when an alarm triggers (section 3.8.6.3).
 	// Example:
 	//
-	//     alarm := NewAlarm()
+	//     alarm := NewAlarm("")
 	//     alarm.SetTrigger("-PT15M")
 	//
 	// Example without the helper:
 	//
-	//     alarm.SetProperty(PropertyTrigger, "-PT15M")
+	//     alarm.SetProperty(ComponentProperty(PropertyTrigger), "-PT15M")
 	//
 	PropertyTrigger Property = "TRIGGER"
 	// PropertyCreated records the creation time (section 3.8.7.1).
@@ -933,7 +954,8 @@ const (
 	//     e.SetCreatedTime(time.Now())
 	//
 	PropertyCreated Property = "CREATED"
-	// PropertyDtstamp is the creation timestamp (section 3.8.7.2).
+	// PropertyDtstamp records message creation or component revision time
+	// (RFC 5545 section 3.8.7.2), not original creation.
 	// Example:
 	//
 	//     e := NewEvent("id")
@@ -955,15 +977,11 @@ const (
 	//     modified, err := e.GetLastModifiedAt()
 	//
 	PropertyLastModified Property = "LAST-MODIFIED"
-	// PropertyRequestStatus conveys the status of a scheduling request
-	// (section 3.8.8.3).
-	// Example:
-	//
-	//     e := NewEvent("id")
-	//     e.SetProperty(PropertyRequestStatus, "2.0;Success")
-	//
+	// PropertyRequestStatus conveys a scheduling request result (RFC 5545 section
+	// 3.8.8.3). See ComponentPropertyRequestStatus for the current serialization limitation.
 	PropertyRequestStatus Property = "REQUEST-STATUS" // TEXT
-	// PropertyName is an extension naming the calendar.
+	// PropertyName names the calendar (RFC 7986 section 5.1).
+	// SetName also writes X-WR-CALNAME for compatibility.
 	// Example:
 	//
 	//     cal := NewCalendar()
@@ -984,7 +1002,7 @@ const (
 	//     cal.SetXWRTimezone("America/New_York")
 	//
 	PropertyXWRTimezone Property = "X-WR-TIMEZONE"
-	// PropertySequence increments on each update to an item (section 3.8.7.4).
+	// PropertySequence records the revision sequence of a component (section 3.8.7.4).
 	// Example:
 	//
 	//     e := NewEvent("id")
@@ -998,14 +1016,12 @@ const (
 	//     cal.SetXWRCalID("a1b2c3")
 	//
 	PropertyXWRCalID Property = "X-WR-RELCALID"
-	// PropertyTimezoneId is defined in RFC 9074 for naming embedded
-	// VTIMEZONE components.
-	// Example:
-	//
-	//     tz := NewTimezone("America/New_York")
-	//     tz.SetTimezoneId("America/New_York")
-	//
+	// PropertyTimezoneId is a non-standard calendar property supported for
+	// compatibility. For RFC 5545 timezone definitions use PropertyTzid in
+	// VTIMEZONE, and ParameterTzid on local DATE-TIME properties.
 	PropertyTimezoneId Property = "TIMEZONE-ID"
+	// PropertySource identifies the URI from which calendar data can be refreshed
+	// (RFC 7986 section 5.8).
 	PropertySource          Property = "SOURCE"
 )
 
@@ -1015,7 +1031,8 @@ const (
 type Parameter string
 
 // IsQuoted reports whether the parameter's value should be quoted when serialized.
-// RFC 5545 section 3.2 specifies ALTREP as the only standard parameter requiring quotes.
+// Currently only ALTREP is selected by this helper; RFC 5545 section 3.2
+// also requires quoting for several other parameters.
 func (p Parameter) IsQuoted() bool {
 	switch p {
 	case ParameterAltrep:
@@ -1052,34 +1069,28 @@ const (
 	//
 	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterCutype), Value: []string{string(CalendarUserTypeIndividual)}})
 	ParameterCutype Parameter = "CUTYPE"
-	// ParameterDelegatedFrom lists participants the request was delegated from (section 3.2.4).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
-	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterDelegatedFrom), Value: []string{"mailto:manager@example.com"}})
+	// ParameterDelegatedFrom lists addresses from which participation was delegated (section 3.2.4).
+	// RFC 5545 requires quoted URI values; the current serializer does not
+	// automatically quote them.
 	ParameterDelegatedFrom Parameter = "DELEGATED-FROM"
-	// ParameterDelegatedTo lists participants the request was delegated to (section 3.2.5).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
-	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterDelegatedTo), Value: []string{"mailto:backup@example.com"}})
+	// ParameterDelegatedTo lists addresses to which participation was delegated (section 3.2.5).
+	// RFC 5545 requires quoted URI values; the current serializer does not
+	// automatically quote them.
 	ParameterDelegatedTo Parameter = "DELEGATED-TO"
-	// ParameterDir gives a reference to directory information (section 3.2.6).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
-	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterDir), Value: []string{"https://example.com/directory/alice"}})
+	// ParameterDir references directory information (section 3.2.6).
+	// RFC 5545 requires quoted URI values; the current serializer does not
+	// automatically quote them.
 	ParameterDir Parameter = "DIR"
 	// ParameterEncoding defines inline attachment encoding (section 3.2.7).
 	// Example using the helper:
 	//
-	//     e.AddAttachment("...base64...", WithEncoding("base64"))
+	//     e.AddAttachment("SGVsbG8=", WithEncoding("BASE64"), WithValue("BINARY"))
 	//
 	// Example without the helper:
 	//
-	//     e.AddAttachment("...", &KeyValues{Key: string(ParameterEncoding), Value: []string{"BASE64"}})
+	//     e.AddAttachment("SGVsbG8=", &KeyValues{Key: string(ParameterEncoding), Value: []string{"BASE64"}}, WithValue("BINARY"))
 	ParameterEncoding Parameter = "ENCODING"
-	// ParameterFmttype is the content type for a binary attachment (section 3.2.8).
+	// ParameterFmttype is the media type for an attachment (section 3.2.8).
 	// Example using the helper:
 	//
 	//     e.AddAttachmentURL("https://example.com/menu.pdf", "application/pdf")
@@ -1092,7 +1103,7 @@ const (
 	// There is no dedicated helper for this parameter.
 	// Example without the helper:
 	//
-	//     fb.SetProperty(PropertyFreebusy, "20240601T120000Z/20240601T130000Z", &KeyValues{Key: string(ParameterFbtype), Value: []string{"BUSY"}})
+	//     fb.AddProperty(ComponentPropertyFreebusy, "20240601T120000Z/20240601T130000Z", &KeyValues{Key: string(ParameterFbtype), Value: []string{"BUSY"}})
 	ParameterFbtype Parameter = "FBTYPE"
 	// ParameterLanguage indicates the language for text values (section 3.2.10).
 	// There is no dedicated helper for this parameter.
@@ -1101,10 +1112,8 @@ const (
 	//     e.SetDescription("Agenda", &KeyValues{Key: string(ParameterLanguage), Value: []string{"en-AU"}})
 	ParameterLanguage Parameter = "LANGUAGE"
 	// ParameterMember identifies group membership (section 3.2.11).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
-	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterMember), Value: []string{"mailto:team@example.com"}})
+	// RFC 5545 requires quoted URI values; the current serializer does not
+	// automatically quote them.
 	ParameterMember Parameter = "MEMBER"
 	// ParameterParticipationStatus holds participation status (section 3.2.12).
 	// Example using the helper:
@@ -1119,19 +1128,18 @@ const (
 	// There is no dedicated helper for this parameter.
 	// Example without the helper:
 	//
-	//     e.SetProperty(PropertyRecurrenceId, "20240608T120000Z", &KeyValues{Key: string(ParameterRange), Value: []string{"THISANDFUTURE"}})
+	//     e.SetProperty(ComponentProperty(PropertyRecurrenceId), "20240608T120000Z", &KeyValues{Key: string(ParameterRange), Value: []string{"THISANDFUTURE"}})
 	ParameterRange Parameter = "RANGE"
-	// ParameterRelated indicates the relationship type for FREEBUSY (section 3.2.14).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
+	// ParameterRelated selects the start or end of the event/task for a relative
+	// alarm TRIGGER (RFC 5545 section 3.2.14).
 	//
-	//     fb.SetProperty(PropertyFreebusy, "20240601T120000Z/20240601T130000Z", &KeyValues{Key: string(ParameterRelated), Value: []string{"START"}})
+	//     alarm.SetTrigger("-PT15M", &KeyValues{Key: string(ParameterRelated), Value: []string{"END"}})
 	ParameterRelated Parameter = "RELATED"
 	// ParameterReltype specifies relationship type for RELATED-TO (section 3.2.15).
 	// There is no dedicated helper for this parameter.
 	// Example without the helper:
 	//
-	//     e.SetProperty(PropertyRelatedTo, "uid@example.com", &KeyValues{Key: string(ParameterReltype), Value: []string{"PARENT"}})
+	//     e.SetProperty(ComponentProperty(PropertyRelatedTo), "uid@example.com", &KeyValues{Key: string(ParameterReltype), Value: []string{"PARENT"}})
 	ParameterReltype Parameter = "RELTYPE"
 	// ParameterRole indicates participant role (section 3.2.16).
 	// Example using the helper:
@@ -1149,31 +1157,31 @@ const (
 	//
 	// Example without the helper:
 	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterRsvp), Value: []string{"true"}})
+	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterRsvp), Value: []string{"TRUE"}})
 	ParameterRsvp Parameter = "RSVP"
-	// ParameterSentBy gives the address responsible for sending a request (section 3.2.18).
-	// There is no dedicated helper for this parameter.
-	// Example without the helper:
-	//
-	//     e.AddAttendee("dev@example.com", &KeyValues{Key: string(ParameterSentBy), Value: []string{"mailto:assistant@example.com"}})
+	// ParameterSentBy identifies the user acting for another (section 3.2.18).
+	// RFC 5545 requires quoted URI values; the current serializer does not
+	// automatically quote them.
 	ParameterSentBy Parameter = "SENT-BY"
 	// ParameterTzid references a time zone identifier (section 3.2.19).
+	// Use on local DATE-TIME with a matching VTIMEZONE; SetStartAt emits UTC.
 	// Example using the helper:
 	//
-	//     e.SetStartAt(time.Now(), WithTZID("America/New_York"))
+	//     e.SetProperty(ComponentPropertyDtStart, "20240611T090000", WithTZID("America/New_York"))
 	//
 	// Example without the helper:
 	//
-	//     e.SetStartAt(time.Now(), &KeyValues{Key: string(ParameterTzid), Value: []string{"America/New_York"}})
+	//     e.SetProperty(ComponentPropertyDtStart, "20240611T090000", &KeyValues{Key: string(ParameterTzid), Value: []string{"America/New_York"}})
 	ParameterTzid Parameter = "TZID"
 	// ParameterValue sets the value data type of the property (section 3.2.20).
+	// All-day setters already supply VALUE=DATE.
 	// Example using the helper:
 	//
-	//     todo.SetAllDayDueAt(time.Now(), WithValue(string(ValueDataTypeDate)))
+	//     todo.SetAllDayDueAt(time.Now())
 	//
 	// Example without the helper:
 	//
-	//     todo.SetAllDayDueAt(time.Now(), &KeyValues{Key: string(ParameterValue), Value: []string{string(ValueDataTypeDate)}})
+	//     todo.SetProperty(ComponentPropertyDue, "20240611", &KeyValues{Key: string(ParameterValue), Value: []string{string(ValueDataTypeDate)}})
 	ParameterValue Parameter = "VALUE"
 )
 
@@ -1339,7 +1347,8 @@ const (
 	ActionDisplay Action = "DISPLAY"
 	// ActionEmail sends an email message.
 	ActionEmail Action = "EMAIL"
-	// ActionProcedure invokes a procedure.
+	// ActionProcedure is the legacy RFC 2445 PROCEDURE action, not a
+	// standard RFC 5545 action.
 	ActionProcedure Action = "PROCEDURE"
 )
 
@@ -1372,10 +1381,9 @@ const (
 // have a more permissive import process and will accept them.
 type Method string
 
-// Method enumerates METHOD property values used with scheduling messages
-// (RFC 5545 section 3.7.2).
+// Scheduling methods are defined in RFC 5546 (see RFC 5545 section 3.7.2).
 const (
-	// MethodPublish publishes a calendar.
+	// MethodPublish publishes calendar component information.
 	MethodPublish Method = "PUBLISH"
 	// MethodRequest requests scheduling.
 	MethodRequest Method = "REQUEST"
@@ -1410,8 +1418,8 @@ type Calendar struct {
 }
 
 // NewCalendar returns a basic Calendar using a default product identifier.
-// The returned calendar satisfies the minimum requirements of RFC 5545 by
-// including the VERSION and PRODID properties.
+// It includes VERSION and PRODID; add at least one valid component before
+// serializing a complete RFC 5545 calendar.
 func NewCalendar() *Calendar {
 	c, _ := NewCalendarWithOptions(
 		WithVersion("2.0"),
@@ -1437,11 +1445,12 @@ func NewCalendarFor(service string) *Calendar {
 // It accepts optional configuration arguments (ops) to customize the output layout,
 // such as setting custom line folding lengths or overriding line endings.
 //
-// Note on Line Endings: By default, uses Unix-style line endings (LF). To strictly comply with the iCalendar
-// specification (RFC 5545), which requires Windows-style line endings (CRLF) for broad
-// compatibility with clients like Outlook and Apple Calendar, pass the explicit formatting option:
+// The default line ending is platform-dependent. To require CRLF as specified
+// by RFC 5545 section 3.1, use:
 //
-//	cal.Serialize(ics.WithNewLineWindows)
+//	cal.Serialize(WithNewLineWindows)
+//
+// Serialize discards serialization errors; use SerializeTo to receive them.
 func (cal *Calendar) Serialize(ops ...any) string {
 	b := &strings.Builder{}
 	// We are intentionally ignoring the return value. _ used to communicate this to lint.
@@ -1477,9 +1486,9 @@ func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
 }
 
 // SerializationConfiguration controls how calendars and components are written
-// out.  MaxLength and PropertyMaxLength correspond to the 75 octet line length
-// recommendations from RFC 5545 section 3.1.  NewLine selects the line
-// termination sequence.
+// out. MaxLength controls property line folding (RFC 5545 section 3.1).
+// PropertyMaxLength is currently not used for folding. NewLine selects the
+// line termination sequence.
 type SerializationConfiguration struct {
 	MaxLength         int
 	NewLine           string
@@ -1491,8 +1500,9 @@ type SerializationConfiguration struct {
 type SerializationOption func(*SerializationConfiguration) error
 
 // parseSerializeOps interprets the optional arguments provided to Serialize or
-// SerializeTo.  It accepts WithLineLength, WithNewLine or a
-// *SerializationConfiguration.  Unsupported types return an error.
+// SerializeTo. It accepts line length, newline, serialization options,
+// timezone mappers and explicit configuration. An explicit configuration
+// returns immediately; unsupported types return an error.
 func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
 	serializeConfig := defaultSerializationOptions()
 	for opi, op := range ops {
@@ -1523,7 +1533,7 @@ func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
 }
 
 // defaultSerializationOptions returns the default values used for calendar
-// serialization.  The line length defaults to 75 characters as recommended by
+// serialization.  The line length defaults to 75 bytes as recommended by
 // the specification and the newline is platform specific.
 func defaultSerializationOptions() *SerializationConfiguration {
 	serializeConfig := &SerializationConfiguration{
@@ -1534,7 +1544,7 @@ func defaultSerializationOptions() *SerializationConfiguration {
 	return serializeConfig
 }
 
-// WithTimezoneMapper configures how Windows timezone identifiers are mapped during parsing.
+// WithTimezoneMapper supplies a custom timezone identifier resolver for parsing.
 func WithTimezoneMapper(mapper TimezoneMapper) ParseOption {
 	return func(c *Calendar) error {
 		c.timezoneMapper = mapper
@@ -1744,8 +1754,8 @@ func WithCustomRequest(request *http.Request) *http.Request {
 
 // ParseCalendarFromUrl retrieves an iCalendar object from the provided URL and
 // parses it.  Many calendaring services expose feeds over HTTP.  This helper
-// performs the request and then calls ParseCalendar on the response body.  The
-// resulting Calendar adheres to the grammar in RFC 5545.
+// performs the request and parses the response body using supplied options.
+// Parsing does not guarantee complete RFC 5545 semantic validation.
 func ParseCalendarFromUrl(url string, opts ...any) (*Calendar, error) {
 	var ctx context.Context
 	var req *http.Request
@@ -1852,8 +1862,8 @@ func WithUnknownPropertyHandler(f func(*Calendar, string, *BaseProperty) error) 
 
 // WithPropertyParser allows custom handling of property parse errors.
 // It is a convenience wrapper; ParseCalendarWithOptions also accepts PropertyParser directly.
-// When a content line fails to parse (e.g. due to malformed parameter names),
-// the parser is called with the raw content line.
+// The parser replaces the default content-line parser and receives every raw
+// logical line. Use FallbackParser to try the default parser before recovery.
 //
 // The parser can:
 //   - Return (*BaseProperty, nil) to use a recovered/replacement property
@@ -1872,7 +1882,8 @@ func WithPropertyParser(f PropertyParser) ParseOption {
 	}
 }
 
-// NewCalendarWithOptions constructs a calendar with sane parser defaults and optional overrides.
+// NewCalendarWithOptions constructs a calendar with parser defaults and optional
+// overrides. VERSION and PRODID are not populated unless supplied as options.
 func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 	c := &Calendar{
 		Components:                     []Component{},
@@ -1920,8 +1931,9 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 //	 VCALENDAR and end with the END property with a value of VCALENDAR."
 //
 // Lines between those markers are parsed into properties and components.
+// This is not a complete RFC conformance validator.
 func ParseCalendar(r io.Reader) (*Calendar, error) {
-	// Default behavior maintains backward compatibility (strict mode)
+	// Default behavior retains the parser policy, not full RFC validation.
 	return ParseCalendarWithOptions(r)
 }
 

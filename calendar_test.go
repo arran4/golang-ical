@@ -3,6 +3,7 @@ package ics
 import (
 	"bytes"
 	"embed"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -38,6 +39,14 @@ func captureMalformedPropertyParser(lines *[]string, next PropertyParser) Proper
 			return nil, nil
 		}
 		return next(rawLine)
+	}
+}
+
+func TestComponentPropertyExtended(t *testing.T) {
+	for _, input := range []string{"CUSTOM", "X-CUSTOM"} {
+		if got := ComponentPropertyExtended(input); got != "X-CUSTOM" {
+			t.Errorf("ComponentPropertyExtended(%q) = %q, want %q", input, got, "X-CUSTOM")
+		}
 	}
 }
 
