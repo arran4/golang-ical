@@ -146,6 +146,38 @@ func TestParseRecurrenceRule(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// RFC 5545 Section 3.3.10: ordwk = 1*2DIGIT ;1 to 53.
+			// A zero ordinal is not representable by the grammar and must not
+			// be silently treated as "no ordinal" (OrdWeek == 0).
+			name:    "invalid BYDAY zero ordinal",
+			input:   "FREQ=MONTHLY;BYDAY=0MO",
+			wantErr: true,
+		},
+		{
+			name:    "invalid BYDAY negative zero ordinal",
+			input:   "FREQ=MONTHLY;BYDAY=-0MO",
+			wantErr: true,
+		},
+		{
+			name:    "invalid BYDAY ordinal above 53",
+			input:   "FREQ=MONTHLY;BYDAY=54MO",
+			wantErr: true,
+		},
+		{
+			name:    "invalid BYDAY ordinal below -53",
+			input:   "FREQ=MONTHLY;BYDAY=-54MO",
+			wantErr: true,
+		},
+		{
+			name:  "valid BYDAY boundary ordinals",
+			input: "FREQ=MONTHLY;BYDAY=53MO,-53SU",
+			want: &RecurrenceRule{
+				Freq:     FrequencyMonthly,
+				Interval: 1,
+				ByDay:    []WeekdayNum{{OrdWeek: 53, Day: WeekdayMonday}, {OrdWeek: -53, Day: WeekdaySunday}},
+			},
+		},
+		{
 			name:    "invalid COUNT",
 			input:   "FREQ=DAILY;COUNT=abc",
 			wantErr: true,
