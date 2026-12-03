@@ -1233,3 +1233,428 @@ END:VCALENDAR
 		}
 	}
 }
+
+//go:embed testdata/calendar_props_after_component.ics
+var lateCalendarPropertyFeed string
+
+// Feeds that put calendar-level properties after VTIMEZONE (seen from
+// spreefolk.de with REFRESH-INTERVAL, X-PUBLISHED-TTL and X-MS-OLK-*) must
+// still parse, and the properties must be kept on the calendar.
+func TestParseCalendarAcceptsCalendarPropsAfterComponent(t *testing.T) {
+	feed := lateCalendarPropertyFeed
+
+	cal, err := ParseCalendar(strings.NewReader(feed))
+	if err != nil {
+		t.Fatalf("ParseCalendar: %v", err)
+	}
+	if n := len(cal.Events()); n != 1 {
+		t.Fatalf("got %d events, want 1", n)
+	}
+	names := map[string]bool{}
+	for _, p := range cal.CalendarProperties {
+		names[p.IANAToken] = true
+	}
+	for _, want := range []string{"REFRESH-INTERVAL", "X-PUBLISHED-TTL", "X-MS-OLK-FORCEINSPECTOROPEN"} {
+		if !names[want] {
+			t.Errorf("calendar property %s not kept; have %v", want, names)
+		}
+	}
+}
+
+// Unknown non-X properties after a component are still rejected, as before.
+func TestParseCalendarStillRejectsUnknownPropAfterComponent(t *testing.T) {
+	const feed = "BEGIN:VCALENDAR\r\n" +
+		"VERSION:2.0\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:x\r\n" +
+		"END:VEVENT\r\n" +
+		"NOTAPROPERTY:1\r\n" +
+		"END:VCALENDAR\r\n"
+	if _, err := ParseCalendar(strings.NewReader(feed)); err == nil {
+		t.Fatal("expected an error for an unknown non-X property after a component")
+	}
+}
+
+const lateCalendarPropertyTestPrefix = "BEGIN:VCALENDAR\r\n" +
+	"VERSION:2.0\r\n" +
+	"PRODID:-//Test//EN\r\n" +
+	"BEGIN:VEVENT\r\n" +
+	"UID:event-1\r\n" +
+	"DTSTAMP:20261001T000000Z\r\n" +
+	"DTSTART:20261201T190000Z\r\n" +
+	"END:VEVENT\r\n"
+
+func TestLateCalendarPropertyClassification(t *testing.T) {
+	for _, tc := range []struct {
+		line, name, value string
+	}{
+		// RFC 7986 §4 and §5.
+		{"UID:calendar-1", "UID", "calendar-1"},
+		{"CATEGORIES:Work", "CATEGORIES", "Work"},
+		{"IMAGE;VALUE=URI:https://example.com/image.png", "IMAGE", "https://example.com/image.png"},
+		{"REFRESH-INTERVAL;VALUE=DURATION:PT1H", "REFRESH-INTERVAL", "PT1H"},
+		// RFC 5545 §3.5: property names are case insensitive.
+		{"name:Example", "NAME", "Example"},
+		{"x-example:yes", "X-EXAMPLE", "yes"},
+		{"X-EXAMPLE:yes", "X-EXAMPLE", "yes"},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			feed := lateCalendarPropertyTestPrefix + tc.line + "\r\nEND:VCALENDAR\r\n"
+			cal, err := ParseCalendar(strings.NewReader(feed))
+			require.NoError(t, err)
+			require.Len(t, cal.Events(), 1)
+			var found *CalendarProperty
+			for i := range cal.CalendarProperties {
+				if equalASCIIToken(cal.CalendarProperties[i].IANAToken, tc.name) {
+					found = &cal.CalendarProperties[i]
+					break
+				}
+			}
+			require.NotNil(t, found, "missing calendar property %s", tc.name)
+			assert.Equal(t, tc.value, found.Value)
+			if tc.name == "REFRESH-INTERVAL" {
+				assert.Equal(t, []string{"DURATION"}, found.ICalParameters["VALUE"])
+			}
+		})
+	}
+}
+
+func TestLateCalendarPropertyHonoursHandler(t *testing.T) {
+	for _, line := range []string{
+		"NAME:Example",
+		"REFRESH-INTERVAL;VALUE=DURATION:PT1H",
+		"X-EXAMPLE:yes",
+		"NOTAPROPERTY:1",
+	} {
+		t.Run(line, func(t *testing.T) {
+			feed := lateCalendarPropertyTestPrefix + line + "\r\nEND:VCALENDAR\r\n"
+			called := false
+			handler := func(c *Calendar, state string, p *BaseProperty) error {
+				called = true
+				assert.Equal(t, "components", state)
+				return DefaultUnknownCalendarPropertyHandler(c, state, p)
+			}
+			_, err := ParseCalendarWithOptions(strings.NewReader(feed), WithUnknownPropertyHandler(handler))
+			require.Error(t, err)
+			assert.True(t, called, "expected custom unknown property handler to be called")
+		})
+	}
+
+	// AcceptUnknownPropertyHandler accepts arbitrary late properties.
+	feed := lateCalendarPropertyTestPrefix + "NOTAPROPERTY:1\r\nEND:VCALENDAR\r\n"
+	cal, err := ParseCalendarWithOptions(strings.NewReader(feed), WithUnknownPropertyHandler(AcceptUnknownPropertyHandler))
+	require.NoError(t, err)
+	assert.NotNil(t, cal.GetProperty("NOTAPROPERTY"))
+}
+
+func TestUnknownComponentPropertyFallbackAndStrictness(t *testing.T) {
+	input := "BEGIN:VCALENDAR\r\n" +
+		"VERSION:2.0\r\n" +
+		"PRODID:-//Test//EN\r\n" +
+		"BEGIN:VTIMEZONE\r\n" +
+		"TZID:America/New_York\r\n" +
+		"TZURL:https://example.com/tz\r\n" +
+		"BEGIN:STANDARD\r\n" +
+		"DTSTART:19701101T020000\r\n" +
+		"TZOFFSETFROM:-0400\r\n" +
+		"TZOFFSETTO:-0500\r\n" +
+		"TZNAME:EST\r\n" +
+		"END:STANDARD\r\n" +
+		"END:VTIMEZONE\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:ev-1\r\n" +
+		"summary:Case Insensitive Known\r\n" +
+		"X-EXT:ok\r\n" +
+		"BEGIN:VALARM\r\n" +
+		"ACTION:DISPLAY\r\n" +
+		"TRIGGER:-PT15M\r\n" +
+		"REPEAT:2\r\n" +
+		"DESCRIPTION:Reminder\r\n" +
+		"X-ALARM-EXT:yes\r\n" +
+		"END:VALARM\r\n" +
+		"END:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+
+	t.Run("recognized properties bypass unknown component property handler", func(t *testing.T) {
+		var seen []string
+		cal, err := ParseCalendarWithOptions(strings.NewReader(input),
+			WithUnknownComponentPropertyHandler(func(cb *ComponentBase, cl *BaseProperty) error {
+				seen = append(seen, cl.IANAToken)
+				return DefaultUnknownComponentPropertyHandler(cb, cl)
+			}),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"X-EXT", "X-ALARM-EXT"}, seen)
+		require.Len(t, cal.Timezones(), 1)
+		require.Len(t, cal.Events(), 1)
+	})
+
+	t.Run("strict handler accepts recognized and X- properties including nested", func(t *testing.T) {
+		cal, err := ParseCalendarWithOptions(strings.NewReader(input),
+			WithUnknownComponentPropertyHandler(StrictUnknownComponentPropertyHandler),
+		)
+		require.NoError(t, err)
+		assert.Len(t, cal.Events(), 1)
+	})
+
+	t.Run("strict handler rejects non-X unknown component property with line info", func(t *testing.T) {
+		bad := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:1\r\nUNKNOWN-PROP:abc\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		_, err := ParseCalendarWithOptions(strings.NewReader(bad),
+			WithUnknownComponentPropertyHandler(StrictUnknownComponentPropertyHandler),
+		)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrUnknownComponentProperty))
+		var mal *MalformedError
+		require.ErrorAs(t, err, &mal)
+		assert.True(t, mal.HasLine)
+		assert.Equal(t, 5, mal.Line)
+	})
+
+	t.Run("skip and repair component property handlers", func(t *testing.T) {
+		bad := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:1\r\nDROPME:1\r\nREPAIRME:raw\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		cal, err := ParseCalendarWithOptions(strings.NewReader(bad),
+			WithUnknownComponentPropertyHandler(func(cb *ComponentBase, cl *BaseProperty) error {
+				if cl.IANAToken == "DROPME" {
+					return ErrPropertySkipped
+				}
+				if cl.IANAToken == "REPAIRME" {
+					cp := *cl
+					cp.Value = "repaired"
+					return DefaultUnknownComponentPropertyHandler(cb, &cp)
+				}
+				return DefaultUnknownComponentPropertyHandler(cb, cl)
+			}),
+		)
+		require.NoError(t, err)
+		ev := cal.Events()[0]
+		assert.Nil(t, ev.GetProperty("DROPME"))
+		repaired := ev.GetProperty("REPAIRME")
+		require.NotNil(t, repaired)
+		assert.Equal(t, "repaired", repaired.Value)
+	})
+
+	t.Run("skip unknown component preserves stream alignment", func(t *testing.T) {
+		feed := "BEGIN:VCALENDAR\r\n" +
+			"VERSION:2.0\r\n" +
+			"BEGIN:X-CUSTOM\r\n" +
+			"FOO:bar\r\n" +
+			"BEGIN:NESTED\r\n" +
+			"A:1\r\n" +
+			"END:NESTED\r\n" +
+			"END:X-CUSTOM\r\n" +
+			"BEGIN:VEVENT\r\n" +
+			"UID:after-skip\r\n" +
+			"END:VEVENT\r\n" +
+			"END:VCALENDAR\r\n"
+
+		for name, h := range map[string]UnknownComponentHandler{
+			"SkipUnknownComponentHandler": SkipUnknownComponentHandler,
+			"ErrPropertySkipped": func(_ *CalendarStream, _ *BaseProperty, _ ...any) (Component, error) {
+				return nil, ErrPropertySkipped
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				cal, err := ParseCalendarWithOptions(strings.NewReader(feed), WithUnknownComponentHandler(h))
+				require.NoError(t, err)
+				require.Len(t, cal.Components, 1)
+				require.Len(t, cal.Events(), 1)
+				assert.Equal(t, "after-skip", cal.Events()[0].Id())
+			})
+		}
+	})
+
+	t.Run("direct ParseComponentWithOptions propagates handlers", func(t *testing.T) {
+		cs := NewCalendarStream(strings.NewReader("UID:1\r\nFOO:bar\r\nEND:VEVENT\r\n"))
+		_, err := ParseComponentWithOptions(cs, &BaseProperty{IANAToken: "BEGIN", Value: "VEVENT"},
+			WithUnknownComponentPropertyHandler(StrictUnknownComponentPropertyHandler), // should reject invalid ParseOption? No, test raw UnknownComponentPropertyHandler
+		)
+		require.Error(t, err)
+
+		cs2 := NewCalendarStream(strings.NewReader("UID:1\r\nFOO:bar\r\nEND:VEVENT\r\n"))
+		_, err = ParseComponentWithOptions(cs2, &BaseProperty{IANAToken: "BEGIN", Value: "VEVENT"},
+			UnknownComponentPropertyHandler(StrictUnknownComponentPropertyHandler),
+		)
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrUnknownComponentProperty))
+	})
+}
+
+// Compile-time checks guaranteeing backward compatibility of existing public API signatures.
+var (
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetStartAt
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetEndAt
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetAllDayStartAt
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetLastModifiedAt
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetDtStampTime
+	_ func(*ComponentBase) (time.Time, error)                     = (*ComponentBase).GetRecurrenceID
+	_ func(*ComponentBase) ([]time.Time, error)                   = (*ComponentBase).GetRDates
+	_ func(*ComponentBase) ([]time.Time, error)                   = (*ComponentBase).GetExDates
+	_ func(*ComponentBase) ([]*RecurrenceRule, error)             = (*ComponentBase).GetRRules
+	_ func(*ComponentBase) ([]*RecurrenceRule, error)             = (*ComponentBase).GetExRules
+	_ func(*ComponentBase, time.Duration) error                   = (*ComponentBase).SetDuration
+	_ func(*CalendarStream) (*ContentLine, int, error)            = (*CalendarStream).ReadLine
+	_ func(*VEvent) (time.Time, error)                            = (*VEvent).GetAllDayEndAt
+	_ func(*VEvent) (time.Time, error)                            = (*VEvent).GetAllDayDueAt
+	_ func(*VTodo) (time.Time, error)                             = (*VTodo).GetDueAt
+	_ func(*VTodo) (time.Time, error)                             = (*VTodo).GetAllDayDueAt
+	_ func(*Calendar, ...any) string                              = (*Calendar).Serialize
+	_ func(string) string                                         = ToText
+	_ func(string) string                                         = FromText
+	_ func(ContentLine) (*BaseProperty, error)                    = ParseProperty
+	_ func(string) (*RecurrenceRule, error)                       = ParseRecurrenceRule
+	_ func(string) (Duration, error)                              = ParseDuration
+	_ func(*VEvent, time.Time, ...any) (bool, error)              = (*VEvent).IsDuring
+	_ func(*VEvent, ...any) (EventInterval, error)                = (*VEvent).Interval
+	_ func(*ComponentBase, ...any) ([]RecurrenceDateValue, error) = (*ComponentBase).GetRDateValues
+	_ func(*ComponentBase, ...any) ([]RecurrenceDateValue, error) = (*ComponentBase).GetExDateValues
+)
+
+func TestBackwardCompatibilityDefaultsAndMergedFeatures(t *testing.T) {
+	t.Run("historical time.Local default for floating DTSTART", func(t *testing.T) {
+		raw := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Compat//EN\r\nBEGIN:VEVENT\r\nUID:compat-local\r\nDTSTAMP:20240101T000000Z\r\nDTSTART:20240615T100000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		cal, err := ParseCalendar(strings.NewReader(raw))
+		require.NoError(t, err)
+		got, err := cal.Events()[0].GetStartAt()
+		require.NoError(t, err)
+		assert.Equal(t, time.Date(2024, 6, 15, 10, 0, 0, 0, time.Local), got)
+	})
+
+	t.Run("legacy setters write UTC regardless of input location", func(t *testing.T) {
+		loc := time.FixedZone("Custom", 5*3600)
+		ts := time.Date(2024, 6, 15, 12, 0, 0, 0, loc)
+		e := NewEvent("utc-compat")
+		e.SetStartAt(ts)
+		e.SetEndAt(ts.Add(time.Hour))
+		assert.Equal(t, "20240615T070000Z", e.GetProperty(ComponentPropertyDtStart).Value)
+		assert.Equal(t, "20240615T080000Z", e.GetProperty(ComponentPropertyDtEnd).Value)
+	})
+
+	t.Run("default ToText and Serialize preserve existing byte strings", func(t *testing.T) {
+		cal := NewCalendar()
+		ev := cal.AddEvent("raw-bytes")
+		ev.SetSummary("ABC\x00DEF")
+		assert.Contains(t, cal.Serialize(), "SUMMARY:ABC\x00DEF")
+		assert.Equal(t, "ABC\x00DEF", ToText("ABC\x00DEF"))
+	})
+
+	t.Run("default ParseCalendar structs remain comparable via Equal", func(t *testing.T) {
+		raw := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Eq//EN\r\nBEGIN:VEVENT\r\nUID:eq\r\nSUMMARY:Hi\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+		c1, err := ParseCalendar(strings.NewReader(raw))
+		require.NoError(t, err)
+		c2, err := ParseCalendar(strings.NewReader(c1.Serialize()))
+		require.NoError(t, err)
+		assert.Equal(t, c1, c2)
+	})
+
+	t.Run("merged features 133 144 165 166 remain intact", func(t *testing.T) {
+		cal := NewCalendar()
+		cal.SetColor("rebeccapurple") // #144
+		ev := cal.AddEvent("merged-features")
+		ev.SetColor("teal")                                               // #144
+		ev.AddProperty(ComponentPropertyCategories, `Finance\, Q4,Board`) // #165
+		ev.AddRrule("FREQ=WEEKLY;BYDAY=MO,FR;COUNT=4")                    // #133
+		ev.AddProperty(ComponentProperty("X-CUSTOM-FIELD"), "ext-val")    // #166
+
+		out := cal.Serialize(WithNewLineWindows)
+		assert.Contains(t, out, "COLOR:rebeccapurple\r\n")
+		assert.Contains(t, out, "CATEGORIES:Finance\\, Q4,Board\r\n")
+		assert.Contains(t, out, "X-CUSTOM-FIELD:ext-val\r\n")
+
+		parsed, err := ParseCalendar(strings.NewReader(out))
+		require.NoError(t, err)
+		pev := parsed.Events()[0]
+		assert.Equal(t, "rebeccapurple", parsed.CalendarProperties[2].Value)
+		assert.Equal(t, "teal", pev.GetProperty(ComponentPropertyColor).Value)
+		assert.Equal(t, `Finance\, Q4,Board`, pev.GetProperty(ComponentPropertyCategories).Value)
+		rules, err := pev.GetRRules()
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+		assert.Equal(t, FrequencyWeekly, rules[0].Freq)
+		assert.Equal(t, 4, rules[0].Count)
+	})
+
+	t.Run("unkeyed 15-field RecurrenceRule literal matches v0.3.8 layout", func(t *testing.T) {
+		until := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+		r := RecurrenceRule{
+			FrequencyDaily,
+			until,
+			true,
+			10,
+			2,
+			[]int{0},
+			[]int{30},
+			[]int{9},
+			[]WeekdayNum{{Day: WeekdayMonday}},
+			[]int{1},
+			[]int{1},
+			[]int{1},
+			[]int{6},
+			[]int{1},
+			WeekdaySunday,
+		}
+		assert.Equal(t, FrequencyDaily, r.Freq)
+		assert.True(t, r.UntilDateOnly)
+		assert.Equal(t, "FREQ=DAILY;UNTIL=20260601;COUNT=10;INTERVAL=2;BYSECOND=0;BYMINUTE=30;BYHOUR=9;BYDAY=MO;BYMONTHDAY=1;BYYEARDAY=1;BYWEEKNO=1;BYMONTH=6;BYSETPOS=1;WKST=SU", r.String())
+	})
+}
+
+//go:embed testdata/rfc_roundtrip.ics
+var rfcRoundTripCalendar string
+
+func TestRFCRoundTripComprehensive(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	require.NoError(t, err)
+
+	rawICS := rfcRoundTripCalendar
+
+	cal, err := ParseCalendarWithOptions(
+		strings.NewReader(rawICS),
+		WithRFC6868Parameters(true),
+		WithFallbackLocation(ny),
+	)
+	require.NoError(t, err)
+
+	// Post-component calendar property preserved (#168/#140).
+	var foundCalName bool
+	for _, cp := range cal.CalendarProperties {
+		if cp.IANAToken == "X-WR-CALNAME" && cp.Value == "Shared Team Calendar" {
+			foundCalName = true
+		}
+	}
+	assert.True(t, foundCalName, "post-component X-WR-CALNAME must be parsed")
+
+	// Serialize with RFC 6868 + CRLF + standards sanitization.
+	serialized := cal.Serialize(WithStandardsSerialization())
+
+	// Parse back again.
+	cal2, err := ParseCalendarWithOptions(
+		strings.NewReader(serialized),
+		WithRFC6868Parameters(true),
+		WithFallbackLocation(ny),
+	)
+	require.NoError(t, err)
+	require.Len(t, cal2.Events(), 1)
+	ev2 := cal2.Events()[0]
+
+	assert.Equal(t, "Quarterly Review; Teams, Planning & Dates 📅🎉", ev2.GetProperty(ComponentPropertySummary).Value)
+	assert.Equal(t, "Work\\, Internal,Planning", ev2.GetProperty(ComponentPropertyCategories).Value)
+	assert.Equal(t, []string{"O\"Brien, Pat\nLead ^1"}, ev2.GetProperty(ComponentPropertyOrganizer).ICalParameters["CN"])
+	assert.Equal(t, ValueDataTypeBinary, ev2.GetProperty(ComponentPropertyAttach).GetValueType())
+
+	start2, err := ev2.GetStartAt()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 6, 1, 9, 0, 0, 0, ny), start2)
+
+	dur2, err := ev2.GetDuration()
+	require.NoError(t, err)
+	assert.Equal(t, Duration{Clock: 90 * time.Minute}, dur2)
+
+	rdates, err := ev2.GetRDateValues()
+	require.NoError(t, err)
+	require.Len(t, rdates, 1)
+	dp, ok := rdates[0].(DurationPeriod)
+	require.True(t, ok)
+	end2, err := dp.EndTime()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 6, 2, 11, 0, 0, 0, time.UTC), end2)
+}

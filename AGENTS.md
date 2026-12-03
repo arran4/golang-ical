@@ -43,3 +43,9 @@ go test -race -count=1 ./...
 go vet ./...
 go build ./examples/... ./cmd/...
 ```
+
+## Test organization
+
+- Place tests in the `_test.go` file corresponding to the implementation under test. Avoid one-off review, issue or feature-specific test files when the existing file is suitable.
+- Separate fuzz, benchmark or external-package tests when that boundary is useful. Use `testdata/` and embedded fixtures for reusable or substantial calendar inputs; preserve meaningful malformed input and exact line endings where relevant.
+- Keep release history and implementation reports in PR descriptions or release notes, not the README. User documentation should explain usage and limitations.

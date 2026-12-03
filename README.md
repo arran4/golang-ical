@@ -427,15 +427,16 @@ e.SetProperty(ics.ComponentPropertyDtEnd, "20240611T100000", ics.WithTZID("Ameri
 
 More complete programs can be found in the `examples` directory and runnable Go examples in [example_test.go](example_test.go).
 
-## Consolidated Features & Options Guide
-
-### Configurable Timezone Fallback & Typed Temporal Values
+## Interpreting calendar dates and times
 
 By default, floating `DATE-TIME` (`20240601T090000`) and civil `DATE` (`20240601`) values fall back to `time.Local` when resolved to `time.Time`. You can override that fallback at parse time, calendar/component level, or per getter call without mutating the underlying property:
 
 ```go
-ny, _ := time.LoadLocation("America/New_York")
+ny, err := time.LoadLocation("America/New_York")
+if err != nil { /* handle error */ }
 cal, err := ics.ParseCalendarWithOptions(r, ics.WithFallbackLocation(ny))
+if err != nil { /* handle error */ }
+event := cal.Events()[0] // assuming the calendar contains an event
 start, err := event.GetStartAt()                         // uses America/New_York for floating/DATE
 startUTC, err := event.GetStartAtWithOptions(time.UTC)   // per-call override
 
@@ -445,38 +446,38 @@ tv, err := event.GetTemporalProperty(ics.ComponentPropertyDtStart)
 
 Use `SetStartAtInLocation`, `SetEndAtInLocation`, `SetDueAtInLocation`, `SetStartAtFloating`, `SetEndAtFloating`, and `SetDueAtFloating` when you want explicit `TZID` or floating output instead of the legacy UTC setters.
 
-### RFC 5545 `DURATION`, `EventInterval`, and `IsDuring`
+## Checking event intervals
 
 Evaluate event intervals and occupancy using RFC 5545 §3.6.1 half-open `[Start, End)` semantics:
 
 ```go
 dur, err := ics.ParseDuration("P1DT2H")
-event.SetDurationValue(dur) // non-mutating on error; use ics.WithReplaceEnd(true) if DTEND is present
+err = event.SetDurationValue(dur) // use ics.WithReplaceEnd(true) if DTEND is present
 
 interval, err := event.Interval()
 active, err := event.IsDuring(pointInTime)
 activeBaseOnly, err := event.IsDuring(pointInTime, ics.BaseOccurrenceOnly(true))
 ```
 
-`IsDuring` evaluates base intervals (`Level 1`), `RDATE`/`EXDATE` including `PERIOD` overrides (`Level 2`), and returns `ErrRecurrenceEvaluationUnsupported` when `RRULE`/`EXRULE` are present unless `BaseOccurrenceOnly(true)` or a custom `RecurrenceEvaluator` is supplied (`Level 3`).
+`IsDuring` evaluates the event's base interval and explicit `RDATE`/`EXDATE` occurrences, including occurrence-specific `PERIOD` durations. It does not expand `RRULE` or legacy `EXRULE` itself: supply a `RecurrenceEvaluator`, or explicitly use `BaseOccurrenceOnly(true)` to ignore recurrence properties. Without either, recurrence evaluation returns `ErrRecurrenceEvaluationUnsupported`. Calendar-wide detached-instance overrides are not evaluated by this event-level helper.
 
-### `RDATE` / `EXDATE` `PERIOD` Values
+### Reading recurrence dates and periods
 
 Access structured `RDATE` and `EXDATE` entries (`DateOccurrence`, `DateTimeOccurrence`, `ExplicitPeriod`, `DurationPeriod`) via `GetRDateValues` / `GetExDateValues`, while `GetRDates()` / `GetExDates()` continue returning start times cleanly even for malformed `PERIOD` tails.
 
-### Unknown Property & Component Policies and Post-Component Properties
+## Handling unfamiliar calendar content
 
-Calendar-level properties appearing after components are parsed cleanly. Customize handling with:
+Recognized calendar properties and `X-` extensions may appear after components in real-world feeds. The default parser accepts these; custom handlers can control unfamiliar or misplaced content:
 
 - `ics.WithUnknownPropertyHandler` / `ics.AcceptKnownCalendarPropertyHandler` / `ics.StrictUnknownCalendarPropertyHandler`
 - `ics.WithUnknownComponentPropertyHandler` / `ics.SkipUnknownComponentPropertyHandler` / `ics.StrictUnknownComponentPropertyHandler`
 - `ics.WithUnknownComponentHandler` / `ics.SkipUnknownComponentHandler` / `ics.StrictUnknownComponentHandler`
 
-### Case-Insensitive Identifiers & `VALUE` Resolution
+## Matching property and parameter identifiers
 
 Property names, parameter names, `VALUE` data types, `RRULE` tokens, and `PERIOD` identifiers are matched ASCII case-insensitively while preserving original casing for round-trips. Use `BaseProperty.ResolveValueType` for custom ambiguity policies.
 
-### Control-Character Policies, RFC 6868 Parameters, and Standards Serialization
+## Choosing serialization and recovery policies
 
 Default `ToText` and `Serialize` preserve existing byte behavior for backward compatibility. Opt into stricter RFC 5545 / RFC 6868 output per call:
 
@@ -484,7 +485,7 @@ Default `ToText` and `Serialize` preserve existing byte behavior for backward co
 // Standards bundle: CRLF line endings, RejectInvalidChars, CR/CRLF -> \n, and RFC 6868 parameters (^n, ^^, ^')
 var buf strings.Builder
 if err := cal.SerializeTo(&buf, ics.WithStandardsSerialization()); err != nil {
-    // Handles disallowed control characters or invalid identifiers without corrupting output
+    // Handle the error; discard the buffer if serialization fails.
 }
 
 // Or configure policies individually (including contextual recovery with InvalidCharContext):
@@ -506,13 +507,13 @@ err = cal.SerializeTo(&customOut, ics.WithInvalidCharHandler(func(ctx ics.Invali
 cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
 ```
 
-### Recurrence `UNTIL` Serialization
+## Formatting recurrence end dates
 
 `RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`). Use `ParseRecurrenceRuleWithTemporal` to inspect whether a parsed `UNTIL` was `CivilDate`, `FloatingDateTime`, or `UTCDateTime`, and use `RecurrenceRule.StringForStart(startTemporalValue)` to format and validate `UNTIL` against `DTSTART` per RFC 5545 §3.3.10 / Erratum 4414.
 
-## Design Principles
+## Design principles
 
-- **Text-oriented storage**: Properties, parameters, slices, and maps remain the canonical calendar representation; typed helpers inspect values on demand without mutating stored text.
-- **Additive compatibility**: Historical defaults and public API signatures stay stable; stricter RFC behaviors and contextual overrides are enabled through options.
-- **Meaningful round-trip preservation**: Unknown properties, parameters, components, and casing are preserved across parse/serialize cycles, though wire details such as parameter ordering, line folding, and equivalent escape forms may normalize rather than remaining universally byte-for-byte identical.
-- **Safe failure and explicit recovery**: Invalid identifiers, contradictory parameter combinations, and disallowed control characters under standards presets report typed errors rather than silently corrupting wire syntax.
+- Existing behaviour, backward compatibility and RFC compliance.
+- Text-oriented storage and meaningful round-trip preservation.
+- Configurability, composability and optional typed interpretation.
+- Simple, idiomatic Go.

@@ -13,8 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestDownstreamUsagePatterns verifies compatibility with real-world usage
-// patterns extracted from downstream Go modules.
+// TestDownstreamUsagePatterns verifies public API compatibility from an external
+// package, using real-world patterns extracted from downstream Go modules.
 func TestDownstreamUsagePatterns(t *testing.T) {
 	// Source: github.com/git-calendar/core @ 8cc08efaaeb766adbc6300a765017dd639b19e21 (pkg/core/ical.go)
 	t.Run("git-calendar/core date check, ErrorPropertyNotFound, and in-place TZID rewrite", func(t *testing.T) {

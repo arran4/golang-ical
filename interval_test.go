@@ -219,3 +219,169 @@ func TestIsDuringRecurrenceLevels2And3(t *testing.T) {
 		assert.Equal(t, "20250501T090000Z", eOverlap.GetProperty(ComponentPropertyExdate).Value)
 	})
 }
+
+func reviewEvent(t *testing.T, properties string, ops ...any) *VEvent {
+	t.Helper()
+	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:review\r\nBEGIN:VEVENT\r\nUID:review\r\nDTSTAMP:20241001T000000Z\r\n" +
+		properties + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+	cal, err := ParseCalendarWithOptions(strings.NewReader(input), ops...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cal.Events()) != 1 {
+		t.Fatal("expected one event")
+	}
+	return cal.Events()[0]
+}
+
+func TestIsDuringRFC5545Boundaries(t *testing.T) {
+	// RFC 5545 section 3.6.1: DTSTART inclusive, DTEND exclusive.
+	start := time.Date(2024, 10, 15, 9, 0, 0, 0, time.UTC)
+	end := start.Add(8 * time.Hour)
+	for _, properties := range []string{
+		"DTSTART:20241015T090000Z\r\nDTEND:20241015T170000Z\r\n",
+		"DTSTART:20241015T090000Z\r\nDURATION:PT8H\r\n",
+	} {
+		event := reviewEvent(t, properties)
+		for _, tc := range []struct {
+			name  string
+			point time.Time
+			want  bool
+		}{
+			{"before", start.Add(-time.Nanosecond), false},
+			{"start", start, true},
+			{"last-instant", end.Add(-time.Nanosecond), true},
+			{"end", end, false},
+			{"after", end.Add(time.Nanosecond), false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := event.IsDuring(tc.point)
+				if err != nil || got != tc.want {
+					t.Errorf("IsDuring(%v) = %v, %v; want %v", tc.point, got, err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestIsDuringDateEventsRFC5545(t *testing.T) {
+	// RFC 5545 section 3.6.1: a DATE DTSTART alone implies one day;
+	// an explicit DATE DTEND is exclusive, including across DST.
+	start := time.Date(2024, 10, 15, 0, 0, 0, 0, time.Local)
+	end := start.AddDate(0, 0, 1)
+	for _, tc := range []struct {
+		name  string
+		props string
+	}{
+		{"explicit", "DTSTART;VALUE=DATE:20241015\r\nDTEND;VALUE=DATE:20241016\r\n"},
+		{"implicit", "DTSTART;VALUE=DATE:20241015\r\n"},
+		{"duration", "DTSTART;VALUE=DATE:20241015\r\nDURATION:P1D\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := reviewEvent(t, tc.props)
+			for _, p := range []struct {
+				name  string
+				point time.Time
+				want  bool
+			}{
+				{"before", start.Add(-time.Nanosecond), false},
+				{"midnight", start, true},
+				{"last-instant", end.Add(-time.Nanosecond), true},
+				{"next-midnight", end, false},
+			} {
+				t.Run(p.name, func(t *testing.T) {
+					got, err := event.IsDuring(p.point)
+					if err != nil || got != p.want {
+						t.Errorf("IsDuring(%v) = %v, %v; want %v", p.point, got, err, p.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestIsDuringImplicitTimedEnd(t *testing.T) {
+	// RFC 5545 section 3.6.1: a DATE-TIME DTSTART with no end or
+	// duration ends at its start. The default half-open interval is empty.
+	event := reviewEvent(t, "DTSTART:20241015T090000Z\r\n")
+	start := time.Date(2024, 10, 15, 9, 0, 0, 0, time.UTC)
+	for _, p := range []time.Time{start.Add(-time.Nanosecond), start, start.Add(time.Nanosecond)} {
+		if got, err := event.IsDuring(p); err != nil || got {
+			t.Errorf("IsDuring(%v) = %v, %v; want false, nil", p, got, err)
+		}
+	}
+}
+
+func TestIsDuringInvalidEventIntervals(t *testing.T) {
+	// RFC 5545 sections 3.6.1, 3.8.2.2 and 3.8.2.5.
+	// Parsing may remain permissive, but interpreting an invalid interval
+	// must not silently authorize a time or report a valid empty interval.
+	for _, tc := range []struct {
+		name  string
+		props string
+	}{
+		{"end-and-duration", "DTSTART:20241015T090000Z\r\nDTEND:20241015T170000Z\r\nDURATION:PT1H\r\n"},
+		{"end-without-start", "DTEND:20241015T170000Z\r\nDURATION:PT1H\r\n"},
+		{"reversed", "DTSTART:20241015T170000Z\r\nDTEND:20241015T090000Z\r\n"},
+		{"equal-explicit", "DTSTART:20241015T090000Z\r\nDTEND:20241015T090000Z\r\n"},
+		{"mixed-types", "DTSTART;VALUE=DATE:20241015\r\nDTEND:20241015T170000Z\r\n"},
+		{"negative", "DTSTART:20241015T090000Z\r\nDURATION:-PT1H\r\n"},
+		{"zero-duration", "DTSTART:20241015T090000Z\r\nDURATION:PT0S\r\n"},
+		{"multiple-durations", "DTSTART:20241015T090000Z\r\nDURATION:PT1H,PT2H\r\n"},
+		{"date-hour-duration", "DTSTART;VALUE=DATE:20241015\r\nDURATION:PT1H\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := reviewEvent(t, tc.props)
+			point := time.Date(2024, 10, 15, 9, 30, 0, 0, time.UTC)
+			if got, err := event.IsDuring(point); err == nil || got {
+				t.Errorf("IsDuring = %v, %v; want false and an error", got, err)
+			}
+		})
+	}
+}
+
+func TestIsDuringDurationAcrossDST(t *testing.T) {
+	// RFC 5545 section 3.3.6: apply days before hours.
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := reviewEvent(t, "DTSTART;TZID=America/New_York:20240309T013000\r\nDURATION:P1DT2H\r\n")
+	// The correct end is 04:30 EDT, not 03:30 EDT.
+	for _, tc := range []struct {
+		point time.Time
+		want  bool
+	}{
+		{time.Date(2024, 3, 10, 4, 0, 0, 0, loc), true},
+		{time.Date(2024, 3, 10, 4, 30, 0, 0, loc), false},
+	} {
+		got, err := event.IsDuring(tc.point)
+		if err != nil || got != tc.want {
+			t.Errorf("IsDuring(%v) = %v, %v; want %v", tc.point, got, err, tc.want)
+		}
+	}
+}
+
+func TestIsDuringRecurrenceNotSilentlyIgnored(t *testing.T) {
+	// RFC 5545 section 3.8.5 defines the recurrence set. Until recurrence
+	// evaluation is implemented, an explicit unsupported error is acceptable.
+	// A successful result must not silently ignore inclusions or exclusions.
+	for _, tc := range []struct {
+		name  string
+		props string
+		point time.Time
+		want  bool
+	}{
+		{"rule", "RRULE:FREQ=DAILY;COUNT=2\r\n", time.Date(2024, 10, 16, 9, 30, 0, 0, time.UTC), true},
+		{"rdate", "RDATE:20241016T090000Z\r\n", time.Date(2024, 10, 16, 9, 30, 0, 0, time.UTC), true},
+		{"exdate", "EXDATE:20241015T090000Z\r\n", time.Date(2024, 10, 15, 9, 30, 0, 0, time.UTC), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			event := reviewEvent(t, "DTSTART:20241015T090000Z\r\nDTEND:20241015T100000Z\r\n"+tc.props)
+			got, err := event.IsDuring(tc.point)
+			if (err != nil && got) || (err == nil && got != tc.want) {
+				t.Errorf("IsDuring = %v, %v; want %v or false with an explicit error", got, err, tc.want)
+			}
+		})
+	}
+}

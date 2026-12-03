@@ -872,3 +872,131 @@ func TestGetExDatesSkipsMalformedPeriodDuration(t *testing.T) {
 	_, err = event.GetExDateValues()
 	require.Error(t, err)
 }
+
+// Compile-time assertions preserve historical component method signatures.
+var _ interface {
+	GetStartAt() (time.Time, error)
+	GetEndAt() (time.Time, error)
+	GetAllDayStartAt() (time.Time, error)
+	GetAllDayEndAt() (time.Time, error)
+	GetLastModifiedAt() (time.Time, error)
+	GetDtStampTime() (time.Time, error)
+	SetStartAt(time.Time, ...PropertyParameter)
+	SetEndAt(time.Time, ...PropertyParameter)
+	SetDuration(time.Duration) error
+} = (*VEvent)(nil)
+
+var _ interface {
+	GetDueAt() (time.Time, error)
+	SetDueAt(time.Time, ...PropertyParameter)
+	SetDuration(time.Duration) error
+} = (*VTodo)(nil)
+
+func TestTimeSetterCompatibility(t *testing.T) {
+	// Preserve the established UTC default even for non-UTC time.Time values.
+	// RFC 5545 section 3.3.5 distinguishes absolute and floating DATE-TIME.
+	for _, loc := range []*time.Location{time.Local, time.FixedZone("ExampleOffset", 10*60*60)} {
+		t.Run(loc.String(), func(t *testing.T) {
+			at := time.Date(2024, 10, 15, 13, 0, 0, 0, loc)
+			want := at.UTC().Format("20060102T150405Z")
+			cal := NewCalendar()
+			event := cal.AddEvent("compat")
+			todo := NewTodo("compat-todo")
+			event.SetStartAt(at)
+			event.SetEndAt(at.Add(time.Hour))
+			todo.SetDueAt(at)
+			for _, tc := range []struct {
+				name string
+				got  string
+				want string
+			}{
+				{"start", event.GetProperty(ComponentPropertyDtStart).Value, want},
+				{"end", event.GetProperty(ComponentPropertyDtEnd).Value, at.Add(time.Hour).UTC().Format("20060102T150405Z")},
+				{"due", todo.GetProperty(ComponentPropertyDue).Value, want},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.got != tc.want {
+						t.Errorf("value = %q, want legacy UTC %q", tc.got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestUTCOnlyTimestampSetters(t *testing.T) {
+	// RFC 5545 sections 3.8.2.1 and 3.8.7.1-3.8.7.3 require UTC.
+	at := time.Date(2024, 10, 15, 13, 0, 0, 0, time.FixedZone("ExampleOffset", 10*60*60))
+	cal := NewCalendar()
+	event := NewEvent("utc")
+	baseEvent := NewEvent("base-modified")
+	todo := NewTodo("utc-todo")
+	event.SetCreatedTime(at)
+	event.SetDtStampTime(at)
+	event.SetLastModifiedAt(at)
+	baseEvent.SetModifiedAt(at)
+	todo.SetCompletedAt(at)
+	cal.SetLastModified(at)
+	want := at.UTC().Format("20060102T150405Z")
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{"created", event.Serialize(defaultSerializationOptions())},
+		{"stamp", event.Serialize(defaultSerializationOptions())},
+		{"modified", event.Serialize(defaultSerializationOptions())},
+		{"base-modified", baseEvent.Serialize(defaultSerializationOptions())},
+		{"completed", todo.Serialize(defaultSerializationOptions())},
+		{"calendar-modified", cal.Serialize()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			property := map[string]string{
+				"created": "CREATED", "stamp": "DTSTAMP", "modified": "LAST-MODIFIED",
+				"completed": "COMPLETED", "calendar-modified": "LAST-MODIFIED",
+				"base-modified": "LAST-MODIFIED",
+			}[tc.name]
+			if !strings.Contains(tc.text, property+":"+want+"\n") {
+				t.Errorf("missing UTC-only %s:%s in %q", property, want, tc.text)
+			}
+		})
+	}
+}
+
+func TestDateSetterRFC5545(t *testing.T) {
+	// RFC 5545 sections 3.2.19, 3.3.4, 3.8.2.3 and 3.8.2.4:
+	// DATE is a calendar date, not a timezone-qualified timestamp.
+	for _, loc := range []*time.Location{time.UTC, time.Local, time.FixedZone("ExampleOffset", 10*60*60)} {
+		t.Run(loc.String(), func(t *testing.T) {
+			at := time.Date(2024, 10, 15, 12, 0, 0, 0, loc)
+			event := NewEvent("date")
+			todo := NewTodo("date-todo")
+			event.SetAllDayStartAt(at)
+			event.SetAllDayEndAt(at.AddDate(0, 0, 1))
+			todo.SetAllDayDueAt(at)
+			for _, tc := range []struct {
+				name string
+				prop *IANAProperty
+				want string
+			}{
+				{"start", event.GetProperty(ComponentPropertyDtStart), "20241015"},
+				{"end", event.GetProperty(ComponentPropertyDtEnd), "20241016"},
+				{"due", todo.GetProperty(ComponentPropertyDue), "20241015"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if tc.prop == nil {
+						t.Fatal("missing property")
+					}
+					if tc.prop.Value != tc.want {
+						t.Errorf("DATE value = %q, want %q", tc.prop.Value, tc.want)
+					}
+					if v := tc.prop.ICalParameters["VALUE"]; len(v) != 1 || v[0] != "DATE" {
+						t.Errorf("VALUE = %v, want DATE", v)
+					}
+					if _, ok := tc.prop.ICalParameters["TZID"]; ok {
+						t.Error("DATE must not have TZID")
+					}
+				})
+			}
+		})
+	}
+}
