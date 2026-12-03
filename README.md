@@ -9,6 +9,8 @@ An ICS / ICal parser and serialiser for Golang.
 
 Because the other libraries didn't quite do what I needed.
 
+Optional packages: [Extensions](extensions/README.md) for vendor-specific properties and [Helpers](helpers/README.md) for application conveniences.
+
 ## How to parse an iCalendar file
 
 ```go
@@ -126,6 +128,17 @@ When to use which constructor:
 - Use `NewCalendarWithOptions(...)` when you need full control at construction time (for example custom `WithVersion(...)` or custom `WithProductId(...)`).
 
 Use `NewCalendarFor(service)` when you publish ICS from multiple applications/tenants and want each feed to identify its producer via `PRODID` while still using library defaults.
+
+### Calendar colors
+
+Set the standard `COLOR` property using a CSS3 color name ([RFC 7986 section 5.9](https://www.rfc-editor.org/rfc/rfc7986#section-5.9)):
+
+```go
+cal.SetColor("cornflowerblue")
+event.SetColor("cornflowerblue")
+```
+
+For vendor-specific calendar colors and optional Go color conversion, see [Extensions](extensions/README.md) and [Helpers](helpers/README.md).
 
 ### Adding Reminders (VALARM)
 
