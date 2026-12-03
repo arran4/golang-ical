@@ -62,11 +62,13 @@ func TestUTCOnlyTimestampSetters(t *testing.T) {
 	// RFC 5545 sections 3.8.2.1 and 3.8.7.1-3.8.7.3 require UTC.
 	at := time.Date(2024, 10, 15, 13, 0, 0, 0, time.FixedZone("ExampleOffset", 10*60*60))
 	cal := NewCalendar()
-	event := cal.AddEvent("utc")
+	event := NewEvent("utc")
+	baseEvent := NewEvent("base-modified")
 	todo := NewTodo("utc-todo")
 	event.SetCreatedTime(at)
 	event.SetDtStampTime(at)
 	event.SetLastModifiedAt(at)
+	baseEvent.SetModifiedAt(at)
 	todo.SetCompletedAt(at)
 	cal.SetLastModified(at)
 	want := at.UTC().Format("20060102T150405Z")
@@ -77,6 +79,7 @@ func TestUTCOnlyTimestampSetters(t *testing.T) {
 		{"created", event.Serialize(defaultSerializationOptions())},
 		{"stamp", event.Serialize(defaultSerializationOptions())},
 		{"modified", event.Serialize(defaultSerializationOptions())},
+		{"base-modified", baseEvent.Serialize(defaultSerializationOptions())},
 		{"completed", todo.Serialize(defaultSerializationOptions())},
 		{"calendar-modified", cal.Serialize()},
 	} {
@@ -84,6 +87,7 @@ func TestUTCOnlyTimestampSetters(t *testing.T) {
 			property := map[string]string{
 				"created": "CREATED", "stamp": "DTSTAMP", "modified": "LAST-MODIFIED",
 				"completed": "COMPLETED", "calendar-modified": "LAST-MODIFIED",
+				"base-modified": "LAST-MODIFIED",
 			}[tc.name]
 			if !strings.Contains(tc.text, property+":"+want+"\n") {
 				t.Errorf("missing UTC-only %s:%s in %q", property, want, tc.text)
