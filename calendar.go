@@ -452,6 +452,18 @@ const (
 	//
 	//     e.SetProperty(ComponentPropertyRDate, "20240615T120000Z")
 	ComponentPropertyRDate = ComponentProperty(PropertyRdate)
+	// ComponentPropertyRepeat maps to REPEAT (RFC 5545 section 3.8.6.2).
+	ComponentPropertyRepeat = ComponentProperty(PropertyRepeat)
+	// ComponentPropertyTzname maps to TZNAME (RFC 5545 section 3.8.3.2).
+	ComponentPropertyTzname = ComponentProperty(PropertyTzname)
+	// ComponentPropertyTzoffsetfrom maps to TZOFFSETFROM (RFC 5545 section 3.8.3.3).
+	ComponentPropertyTzoffsetfrom = ComponentProperty(PropertyTzoffsetfrom)
+	// ComponentPropertyTzoffsetto maps to TZOFFSETTO (RFC 5545 section 3.8.3.4).
+	ComponentPropertyTzoffsetto = ComponentProperty(PropertyTzoffsetto)
+	// ComponentPropertyTzurl maps to TZURL (RFC 5545 section 3.8.3.5).
+	ComponentPropertyTzurl = ComponentProperty(PropertyTzurl)
+	// ComponentPropertyImage maps to IMAGE (RFC 7986 section 5.10).
+	ComponentPropertyImage = ComponentProperty(PropertyImage)
 )
 
 // Required reports whether the property is mandatory for the given component
@@ -633,6 +645,10 @@ const (
 	//     cal.SetRefreshInterval("PT1H")
 	//
 	PropertyRefreshInterval Property = "REFRESH-INTERVAL;VALUE=DURATION"
+	// PropertyRefreshIntervalName is the bare REFRESH-INTERVAL property token
+	// (RFC 7986 section 5.7). PropertyRefreshInterval is retained for
+	// compatibility with SetRefreshInterval callers.
+	PropertyRefreshIntervalName Property = "REFRESH-INTERVAL"
 	// PropertyAttach adds a binary or URI attachment (section 3.8.1.1).
 	// Example:
 	//
@@ -1032,7 +1048,10 @@ const (
 	PropertyTimezoneId Property = "TIMEZONE-ID"
 	// PropertySource identifies the URI from which calendar data can be refreshed
 	// (RFC 7986 section 5.8).
-	PropertySource          Property = "SOURCE"
+	PropertySource Property = "SOURCE"
+	// PropertyImage identifies an image associated with a calendar or component
+	// (RFC 7986 section 5.10).
+	PropertyImage Property = "IMAGE"
 )
 
 // Parameter enumerates the named property parameters used when serializing
@@ -1044,7 +1063,7 @@ type Parameter string
 // Currently only ALTREP is selected by this helper; RFC 5545 section 3.2
 // also requires quoting for several other parameters.
 func (p Parameter) IsQuoted() bool {
-	switch p {
+	switch Parameter(upperASCIIToken(string(p))) {
 	case ParameterAltrep:
 		return true
 	}
@@ -1420,11 +1439,17 @@ type CalendarProperty struct {
 // it must contain at least one component such as VEVENT.  NewCalendar and
 // NewCalendarFor create a calendar populated with those required fields.
 type Calendar struct {
-	Components                     []Component
-	CalendarProperties             []CalendarProperty
-	unknownCalendarPropertyHandler func(cal *Calendar, state string, cl *BaseProperty) error
-	propertyParser                 PropertyParser
-	timezoneMapper                 TimezoneMapper
+	Components                      []Component
+	CalendarProperties              []CalendarProperty
+	unknownCalendarPropertyHandler  func(cal *Calendar, state string, cl *BaseProperty) error
+	unknownComponentPropertyHandler UnknownComponentPropertyHandler
+	unknownComponentHandler         UnknownComponentHandler
+	propertyParser                  PropertyParser
+	timezoneMapper                  TimezoneMapper
+	fallbackLocation                *time.Location
+	parameterCodec                  ParameterValueCodec
+	ambiguityPolicy                 AmbiguityPolicy
+	parameterResolver               ParameterResolver
 }
 
 // NewCalendar returns a basic Calendar using a default product identifier.
@@ -1472,7 +1497,15 @@ type WithLineLength int
 type WithNewLine string
 
 func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
-	serializeConfig, err := parseSerializeOps(ops)
+	var defaultCodec ParameterValueCodec
+	defaultPolicy := AmbiguityPreferCanonical
+	var defaultResolver ParameterResolver
+	if cal != nil {
+		defaultCodec = cal.parameterCodec
+		defaultPolicy = cal.ambiguityPolicy
+		defaultResolver = cal.parameterResolver
+	}
+	serializeConfig, err := parseSerializeOpsWithDefaults(defaultCodec, defaultPolicy, defaultResolver, ops)
 	if err != nil {
 		return err
 	}
@@ -1500,10 +1533,15 @@ func (cal *Calendar) SerializeTo(w io.Writer, ops ...any) error {
 // PropertyMaxLength is currently not used for folding. NewLine selects the
 // line termination sequence.
 type SerializationConfiguration struct {
-	MaxLength         int
-	NewLine           string
-	PropertyMaxLength int
-	timezoneMapper    TimezoneSerializationMapper
+	MaxLength           int
+	NewLine             string
+	PropertyMaxLength   int
+	timezoneMapper      TimezoneSerializationMapper
+	invalidCharHandler  InvalidCharHandler
+	normalizeLineBreaks bool
+	parameterCodec      ParameterValueCodec
+	ambiguityPolicy     AmbiguityPolicy
+	parameterResolver   ParameterResolver
 }
 
 // SerializationOption provides functional options for Serialize and SerializeTo.
@@ -1511,10 +1549,16 @@ type SerializationOption func(*SerializationConfiguration) error
 
 // parseSerializeOps interprets the optional arguments provided to Serialize or
 // SerializeTo. It accepts line length, newline, serialization options,
-// timezone mappers and explicit configuration. An explicit configuration
-// returns immediately; unsupported types return an error.
+// encoding/parameter options, ambiguity policies, timezone mappers, and explicit configuration.
 func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
+	return parseSerializeOpsWithDefaults(nil, AmbiguityPreferCanonical, nil, ops)
+}
+
+func parseSerializeOpsWithDefaults(defaultCodec ParameterValueCodec, defaultPolicy AmbiguityPolicy, defaultResolver ParameterResolver, ops []any) (*SerializationConfiguration, error) {
 	serializeConfig := defaultSerializationOptions()
+	serializeConfig.parameterCodec = defaultCodec
+	serializeConfig.ambiguityPolicy = defaultPolicy
+	serializeConfig.parameterResolver = defaultResolver
 	for opi, op := range ops {
 		switch op := op.(type) {
 		case WithLineLength:
@@ -1527,6 +1571,24 @@ func parseSerializeOps(ops []any) (*SerializationConfiguration, error) {
 					return nil, err
 				}
 			}
+		case InvalidCharHandlerOption:
+			serializeConfig.invalidCharHandler = op.handler
+		case InvalidCharHandler:
+			serializeConfig.invalidCharHandler = op
+		case func(InvalidCharContext) (string, error):
+			serializeConfig.invalidCharHandler = InvalidCharHandler(op)
+		case NormalizeLineBreaksOption:
+			serializeConfig.normalizeLineBreaks = bool(op)
+		case ParameterCodecOption:
+			serializeConfig.parameterCodec = op.codec
+		case ParameterValueCodec:
+			serializeConfig.parameterCodec = op
+		case AmbiguityPolicy:
+			serializeConfig.ambiguityPolicy = op
+		case ParameterResolver:
+			serializeConfig.parameterResolver = op
+		case func(Parameter, map[string][]string) (string, []string, error):
+			serializeConfig.parameterResolver = ParameterResolver(op)
 		case *SerializationConfiguration:
 			return op, nil
 		case TimezoneSerializationMapper:
@@ -1659,6 +1721,8 @@ func (cal *Calendar) SetDescription(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyDescription, s, params...)
 }
 
+// SetLastModified writes the timestamp in UTC (RFC 5545 section 3.8.7.3 and RFC 7986 section 5.4).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cal *Calendar) SetLastModified(t time.Time, params ...PropertyParameter) {
 	cal.setProperty(PropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
@@ -1683,13 +1747,49 @@ func (cal *Calendar) SetTimezoneId(s string, params ...PropertyParameter) {
 	cal.setProperty(PropertyTimezoneId, s, params...)
 }
 
+// SetFallbackLocation sets the calendar-scoped fallback *time.Location used to
+// interpret floating DATE-TIME and civil DATE values on the calendar's
+// components when no explicit UTC or TZID timezone is present.
+func (cal *Calendar) SetFallbackLocation(loc *time.Location) error {
+	if loc == nil {
+		return fmt.Errorf("%w: nil *time.Location", ErrInvalidOpArg)
+	}
+	cal.fallbackLocation = loc
+	for _, c := range cal.Components {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(loc)
+			}
+		}
+	}
+	return nil
+}
+
+// GetFallbackLocation returns the calendar's configured fallback location, or nil
+// when the historical time.Local default is active.
+func (cal *Calendar) GetFallbackLocation() *time.Location {
+	if cal == nil {
+		return nil
+	}
+	return cal.fallbackLocation
+}
+
 func (cal *Calendar) componentParseOptions() []any {
-	opts := make([]any, 0, 2)
+	opts := make([]any, 0, 5)
 	if cal.propertyParser != nil {
 		opts = append(opts, cal.propertyParser)
 	}
+	if cal.unknownComponentPropertyHandler != nil {
+		opts = append(opts, cal.unknownComponentPropertyHandler)
+	}
+	if cal.unknownComponentHandler != nil {
+		opts = append(opts, cal.unknownComponentHandler)
+	}
 	if cal.timezoneMapper != nil {
 		opts = append(opts, cal.timezoneMapper)
+	}
+	if cal.fallbackLocation != nil {
+		opts = append(opts, cal.fallbackLocation)
 	}
 	return opts
 }
@@ -1705,17 +1805,100 @@ func (cal *Calendar) addComponent(c Component) {
 			}
 		}
 	}
+	if cal.fallbackLocation != nil {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(cal.fallbackLocation)
+			}
+		}
+	}
 	cal.Components = append(cal.Components, c)
 }
 
-// GetProperty returns the first matching calendar property, or nil if absent.
+// GetProperty returns the first exact matching calendar property, or the first
+// ASCII case-insensitive match if no exact match exists, or nil if absent.
 func (cal *Calendar) GetProperty(property Property) *CalendarProperty {
-	for i := range cal.CalendarProperties {
-		if cal.CalendarProperties[i].IANAToken == string(property) {
-			return &cal.CalendarProperties[i]
+	return cal.GetPropertyWithOptions(property)
+}
+
+// GetPropertyWithOptions returns the first matching calendar property using an
+// optional IdentifierMatcher or ordered IdentifierMatchers (defaulting to exact
+// match first, then ASCII case-insensitive).
+func (cal *Calendar) GetPropertyWithOptions(property Property, opts ...any) *CalendarProperty {
+	stages := defaultFirstMatchStages
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
 		}
 	}
-	return nil
+	idx := findFirstMatchingIndex(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	if idx < 0 {
+		return nil
+	}
+	return &cal.CalendarProperties[idx]
+}
+
+func calendarPropToken(p CalendarProperty) string { return p.IANAToken }
+
+// GetProperties returns all calendar properties matching property using ASCII
+// case-insensitive comparison.
+func (cal *Calendar) GetProperties(property Property) []*CalendarProperty {
+	return cal.GetPropertiesWithOptions(property)
+}
+
+// GetPropertiesWithOptions returns all matching calendar properties using an
+// optional IdentifierMatcher or ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch).
+func (cal *Calendar) GetPropertiesWithOptions(property Property, opts ...any) []*CalendarProperty {
+	stages := defaultAllMatchStages
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		}
+	}
+	indices := findAllMatchingIndices(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	if len(indices) == 0 {
+		return nil
+	}
+	result := make([]*CalendarProperty, 0, len(indices))
+	for _, idx := range indices {
+		result = append(result, &cal.CalendarProperties[idx])
+	}
+	return result
+}
+
+// HasProperty reports whether a matching calendar property is present.
+func (cal *Calendar) HasProperty(property Property) bool {
+	return cal.GetProperty(property) != nil
 }
 
 // GetColor returns the calendar COLOR property, or nil if absent.
@@ -1732,34 +1915,122 @@ func (cal *Calendar) GetColorAsString() string {
 	return p.Value
 }
 
-// SetProperty replaces the first matching calendar property and its parameters,
-// or adds it if absent. Other occurrences are left unchanged.
+// SetProperty replaces the first exact matching calendar property (or first
+// ASCII case-insensitive match, preserving its existing IANAToken spelling) and
+// its parameters, or adds it if absent. Other occurrences are left unchanged.
 func (cal *Calendar) SetProperty(property Property, value string, params ...PropertyParameter) {
 	cal.setProperty(property, value, params...)
 }
 
-func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
-	for i := range cal.CalendarProperties {
-		if cal.CalendarProperties[i].IANAToken == string(property) {
-			cal.CalendarProperties[i].Value = value
-			cal.CalendarProperties[i].ICalParameters = map[string][]string{}
-			for _, p := range params {
-				k, v := p.KeyValue()
-				cal.CalendarProperties[i].ICalParameters[k] = v
+// SetPropertyWithOptions updates or adds a calendar property with optional
+// IdentifierMatcher, IdentifierMatchers, PropertyParameter, PreserveParametersOption,
+// and MergeParametersOption arguments.
+func (cal *Calendar) SetPropertyWithOptions(property Property, value string, opts ...any) error {
+	stages := defaultFirstMatchStages
+	var preserve bool
+	var merge bool
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
 			}
-			return
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		case PreserveParametersOption:
+			preserve = bool(v)
+		case MergeParametersOption:
+			merge = bool(v)
+		default:
+			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
+	}
+	cal.setPropertyWithOptions(property, value, stages, preserve, merge, params)
+	return nil
+}
+
+// RemovePropertyWithOptions removes matching calendar properties using optional
+// IdentifierMatcher, IdentifierMatchers, and filter predicates.
+func (cal *Calendar) RemovePropertyWithOptions(property Property, opts ...any) ([]CalendarProperty, error) {
+	stages := defaultAllMatchStages
+	var predicate func(CalendarProperty) bool
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		case func(CalendarProperty) bool:
+			predicate = v
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	indices := findAllMatchingIndices(cal.CalendarProperties, calendarPropToken, string(property), stages)
+	matchedSet := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		matchedSet[idx] = true
+	}
+	var kept []CalendarProperty
+	var removed []CalendarProperty
+	for i := range cal.CalendarProperties {
+		if !matchedSet[i] || (predicate != nil && !predicate(cal.CalendarProperties[i])) {
+			kept = append(kept, cal.CalendarProperties[i])
+		} else {
+			removed = append(removed, cal.CalendarProperties[i])
+		}
+	}
+	cal.CalendarProperties = kept
+	return removed, nil
+}
+
+func (cal *Calendar) setProperty(property Property, value string, params ...PropertyParameter) {
+	cal.setPropertyWithOptions(property, value, defaultFirstMatchStages, false, false, params)
+}
+
+func (cal *Calendar) setPropertyWithOptions(property Property, value string, stages IdentifierMatchers, preserve bool, merge bool, params []PropertyParameter) {
+	target := string(property)
+	idx := findFirstMatchingIndex(cal.CalendarProperties, calendarPropToken, target, stages)
+	if idx >= 0 {
+		cal.CalendarProperties[idx].Value = value
+		cal.CalendarProperties[idx].ICalParameters = applyPropertyParameters(cal.CalendarProperties[idx].ICalParameters, params, preserve, merge)
+		return
 	}
 	r := CalendarProperty{
 		BaseProperty{
-			IANAToken:      string(property),
+			IANAToken:      target,
 			Value:          value,
-			ICalParameters: map[string][]string{},
+			ICalParameters: applyPropertyParameters(nil, params, false, false),
 		},
-	}
-	for _, p := range params {
-		k, v := p.KeyValue()
-		r.ICalParameters[k] = v
 	}
 	cal.CalendarProperties = append(cal.CalendarProperties, r)
 }
@@ -1846,6 +2117,20 @@ func ParseCalendarFromUrl(url string, opts ...any) (*Calendar, error) {
 			parseOpts = append(parseOpts, opt)
 		case func(string) *time.Location:
 			parseOpts = append(parseOpts, opt)
+		case UnknownComponentPropertyHandler:
+			parseOpts = append(parseOpts, opt)
+		case func(*ComponentBase, *BaseProperty) error:
+			parseOpts = append(parseOpts, opt)
+		case UnknownComponentHandler:
+			parseOpts = append(parseOpts, opt)
+		case func(*CalendarStream, *BaseProperty, ...any) (Component, error):
+			parseOpts = append(parseOpts, opt)
+		case *time.Location:
+			parseOpts = append(parseOpts, opt)
+		case time.Location:
+			parseOpts = append(parseOpts, opt)
+		case FallbackLocationOption:
+			parseOpts = append(parseOpts, opt)
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
@@ -1893,6 +2178,23 @@ type ParseOption func(*Calendar) error
 // CalendarOption provides functional options for Calendar construction.
 type CalendarOption func(*Calendar) error
 
+// UnknownComponentPropertyHandler controls how component properties that fall
+// through the parser switch are handled. The default implementation preserves
+// the property verbatim as an IANA property.
+type UnknownComponentPropertyHandler func(*ComponentBase, *BaseProperty) error
+
+// UnknownComponentHandler controls how unknown component types are handled.
+// The default implementation preserves the component as a GeneralComponent,
+// while the strict variant rejects non-X- experimental component names.
+type UnknownComponentHandler func(*CalendarStream, *BaseProperty, ...any) (Component, error)
+
+// DefaultUnknownComponentPropertyHandler preserves an unknown component property
+// verbatim so the calendar can round-trip non-standard extensions.
+func DefaultUnknownComponentPropertyHandler(cb *ComponentBase, cl *BaseProperty) error {
+	cb.Properties = append(cb.Properties, IANAProperty{*cl})
+	return nil
+}
+
 // WithVersion sets the calendar version.
 func WithVersion(version string, params ...PropertyParameter) CalendarOption {
 	return func(c *Calendar) error {
@@ -1912,7 +2214,31 @@ func WithProductId(productID string, params ...PropertyParameter) CalendarOption
 // WithUnknownPropertyHandler allows custom handling of unknown properties
 func WithUnknownPropertyHandler(f func(*Calendar, string, *BaseProperty) error) ParseOption {
 	return func(c *Calendar) error {
-		c.unknownCalendarPropertyHandler = f
+		if f != nil {
+			c.unknownCalendarPropertyHandler = f
+		}
+		return nil
+	}
+}
+
+// WithUnknownComponentPropertyHandler allows custom handling of component
+// properties that are not handled explicitly by the parser switch.
+func WithUnknownComponentPropertyHandler(f UnknownComponentPropertyHandler) ParseOption {
+	return func(c *Calendar) error {
+		if f != nil {
+			c.unknownComponentPropertyHandler = f
+		}
+		return nil
+	}
+}
+
+// WithUnknownComponentHandler allows custom handling of unknown component
+// types encountered while parsing nested BEGIN/END blocks.
+func WithUnknownComponentHandler(f UnknownComponentHandler) ParseOption {
+	return func(c *Calendar) error {
+		if f != nil {
+			c.unknownComponentHandler = f
+		}
 		return nil
 	}
 }
@@ -1943,11 +2269,10 @@ func WithPropertyParser(f PropertyParser) ParseOption {
 // overrides. VERSION and PRODID are not populated unless supplied as options.
 func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 	c := &Calendar{
-		Components:                     []Component{},
-		CalendarProperties:             []CalendarProperty{},
-		unknownCalendarPropertyHandler: DefaultUnknownCalendarPropertyHandler,
-		propertyParser:                 parseProperty,
+		Components:         []Component{},
+		CalendarProperties: []CalendarProperty{},
 	}
+	hasCustomParser := false
 	for i, opt := range options {
 		switch opt := opt.(type) {
 		case CalendarOption:
@@ -1966,16 +2291,65 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			c.timezoneMapper = opt
 		case func(string) *time.Location:
 			c.timezoneMapper = TimezoneMapper(opt)
+		case FallbackLocationOption:
+			if opt.location == nil {
+				return nil, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			c.fallbackLocation = opt.location
+		case *time.Location:
+			if opt == nil {
+				return nil, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			c.fallbackLocation = opt
+		case time.Location:
+			loc := opt
+			c.fallbackLocation = &loc
+		case ParameterCodecOption:
+			c.parameterCodec = opt.codec
+		case ParameterValueCodec:
+			c.parameterCodec = opt
+		case AmbiguityPolicy:
+			c.ambiguityPolicy = opt
+		case ParameterResolver:
+			c.parameterResolver = opt
+		case func(Parameter, map[string][]string) (string, []string, error):
+			c.parameterResolver = ParameterResolver(opt)
 		case PropertyParser:
 			if opt != nil {
 				c.propertyParser = opt
+				hasCustomParser = true
+			}
+		case UnknownComponentPropertyHandler:
+			if opt != nil {
+				c.unknownComponentPropertyHandler = opt
+			}
+		case UnknownComponentHandler:
+			if opt != nil {
+				c.unknownComponentHandler = opt
 			}
 		case func(ContentLine) (*BaseProperty, error):
 			if opt != nil {
 				c.propertyParser = PropertyParser(opt)
+				hasCustomParser = true
+			}
+		case func(*ComponentBase, *BaseProperty) error:
+			if opt != nil {
+				c.unknownComponentPropertyHandler = UnknownComponentPropertyHandler(opt)
+			}
+		case func(*CalendarStream, *BaseProperty, ...any) (Component, error):
+			if opt != nil {
+				c.unknownComponentHandler = UnknownComponentHandler(opt)
 			}
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	if !hasCustomParser && (c.parameterCodec != nil || c.ambiguityPolicy != AmbiguityPreferCanonical || c.parameterResolver != nil) {
+		codec := c.parameterCodec
+		policy := c.ambiguityPolicy
+		resolver := c.parameterResolver
+		c.propertyParser = func(raw ContentLine) (*BaseProperty, error) {
+			return parsePropertyWithOptions(raw, codec, policy, resolver)
 		}
 	}
 	return c, nil
@@ -1994,12 +2368,32 @@ func ParseCalendar(r io.Reader) (*Calendar, error) {
 	return ParseCalendarWithOptions(r)
 }
 
+func (c *Calendar) getPropertyParser() PropertyParser {
+	if c != nil && c.propertyParser != nil {
+		return c.propertyParser
+	}
+	return parseProperty
+}
+
+func (c *Calendar) getUnknownCalendarPropertyHandler() func(cal *Calendar, state string, cl *BaseProperty) error {
+	if c != nil && c.unknownCalendarPropertyHandler != nil {
+		return c.unknownCalendarPropertyHandler
+	}
+	return AcceptKnownCalendarPropertyHandler
+}
+
+// ParseCalendarWithOptions parses a VCALENDAR object from r with optional
+// ParseOption, TimezoneMapper, FallbackLocationOption, PropertyParser,
+// UnknownComponentPropertyHandler, UnknownComponentHandler, or
+// ParameterValueCodec arguments.
 func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 	state := "begin"
 	c, err := NewCalendarWithOptions(options...)
 	if err != nil {
 		return nil, err
 	}
+	propParser := c.getPropertyParser()
+	unknownCalHandler := c.getUnknownCalendarPropertyHandler()
 	cs := NewCalendarStream(r)
 	cont := true
 	for cont {
@@ -2015,7 +2409,7 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 		if l == nil || len(*l) == 0 {
 			continue
 		}
-		line, err := c.propertyParser(*l)
+		line, err := propParser(*l)
 		if err != nil {
 			if errors.Is(err, ErrPropertySkipped) {
 				continue
@@ -2027,44 +2421,46 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 		}
 		switch state {
 		case "begin":
-			switch line.IANAToken {
+			switch upperASCIIToken(line.IANAToken) {
 			case "BEGIN":
-				switch line.Value {
-				case "VCALENDAR":
+				if equalASCIIToken(line.Value, string(ComponentVCalendar)) {
 					state = "properties"
-				default:
+				} else {
 					return nil, NewMalformedError(lineNo, -1, ErrExpectedVCalendar)
 				}
 			default:
 				return nil, NewMalformedError(lineNo, -1, ErrExpectedBegin)
 			}
 		case "properties":
-			switch line.IANAToken {
+			switch upperASCIIToken(line.IANAToken) {
 			case "END":
-				switch line.Value {
-				case "VCALENDAR":
+				if equalASCIIToken(line.Value, string(ComponentVCalendar)) {
 					state = "end"
-				default:
+				} else {
 					return nil, NewMalformedError(lineNo, -1, ErrExpectedEnd)
 				}
 			case "BEGIN":
 				state = "components"
-			case string(PropertyCalscale), string(PropertyMethod), string(PropertyProductId), string(PropertyVersion), string(PropertyName), string(PropertyXWRCalName), string(PropertyXWRCalDesc), string(PropertyXWRTimezone), string(PropertyXWRCalID), string(PropertyXPublishedTTL), string(PropertyRefreshInterval), string(PropertyColor), string(PropertyDescription), string(PropertyLastModified), string(PropertyUrl), string(PropertyTzid), string(PropertyTimezoneId), string(PropertySource):
-				c.CalendarProperties = append(c.CalendarProperties, CalendarProperty{*line})
 			default:
-				c.CalendarProperties = append(c.CalendarProperties, CalendarProperty{*line})
+				if isKnownCalendarProperty(line.IANAToken) {
+					c.CalendarProperties = append(c.CalendarProperties, CalendarProperty{*line})
+				} else if err := unknownCalHandler(c, state, line); err != nil {
+					if errors.Is(err, ErrPropertySkipped) {
+						continue
+					}
+					return nil, NewMalformedError(lineNo, -1, err)
+				}
 			}
 			if state != "components" {
 				break
 			}
 			fallthrough
 		case "components":
-			switch line.IANAToken {
+			switch upperASCIIToken(line.IANAToken) {
 			case "END":
-				switch line.Value {
-				case "VCALENDAR":
+				if equalASCIIToken(line.Value, string(ComponentVCalendar)) {
 					state = "end"
-				default:
+				} else {
 					return nil, NewMalformedError(lineNo, -1, ErrExpectedEnd)
 				}
 			case "BEGIN":
@@ -2076,7 +2472,10 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 					c.Components = append(c.Components, co)
 				}
 			default:
-				if err := c.unknownCalendarPropertyHandler(c, state, line); err != nil {
+				if err := unknownCalHandler(c, state, line); err != nil {
+					if errors.Is(err, ErrPropertySkipped) {
+						continue
+					}
 					return nil, NewMalformedError(lineNo, -1, err)
 				}
 			}
@@ -2089,8 +2488,42 @@ func ParseCalendarWithOptions(r io.Reader, options ...any) (*Calendar, error) {
 	return c, nil
 }
 
-// AcceptUnknownPropertyHandler allows properties between components (non-standard but occurs in real-world ICS files)
-// These properties are added to the calendar properties list
+// isKnownCalendarProperty reports whether name is a recognized RFC 5545,
+// RFC 7986, or historical compatibility calendar-level property.
+func isKnownCalendarProperty(name string) bool {
+	switch Property(upperASCIIToken(name)) {
+	// RFC 5545 §3.7.
+	case PropertyCalscale, PropertyMethod, PropertyProductId, PropertyVersion:
+		return true
+	// RFC 7986 §4 & §5.
+	case PropertyName, PropertyDescription, PropertyUid, PropertyLastModified,
+		PropertyUrl, PropertyCategories, PropertyColor, PropertySource,
+		PropertyRefreshIntervalName, PropertyImage:
+		return true
+	// Historical calendar-level compatibility properties.
+	case PropertyTzid, PropertyTimezoneId, PropertyXWRCalName, PropertyXWRCalDesc,
+		PropertyXWRTimezone, PropertyXWRCalID, PropertyXPublishedTTL:
+		return true
+	default:
+		return false
+	}
+}
+
+// AcceptKnownCalendarPropertyHandler is the default calendar property handler.
+// It preserves arbitrary properties before the first component, and accepts
+// recognized calendar properties and X- extensions appearing after components
+// while rejecting unrecognized non-X properties after components.
+func AcceptKnownCalendarPropertyHandler(cal *Calendar, state string, cl *BaseProperty) error {
+	if state == "components" &&
+		(isKnownCalendarProperty(cl.IANAToken) || hasASCIITokenPrefix(cl.IANAToken, "X-")) {
+		cal.CalendarProperties = append(cal.CalendarProperties, CalendarProperty{*cl})
+		return nil
+	}
+	return DefaultUnknownCalendarPropertyHandler(cal, state, cl)
+}
+
+// AcceptUnknownPropertyHandler allows properties between components (non-standard but occurs in real-world ICS files).
+// These properties are added to the calendar properties list.
 func AcceptUnknownPropertyHandler(cal *Calendar, state string, cl *BaseProperty) error {
 	switch state {
 	case "components":
@@ -2101,8 +2534,28 @@ func AcceptUnknownPropertyHandler(cal *Calendar, state string, cl *BaseProperty)
 	}
 }
 
+// DefaultUnknownCalendarPropertyHandler preserves arbitrary properties in the
+// properties state and rejects properties appearing after components.
 func DefaultUnknownCalendarPropertyHandler(cal *Calendar, state string, cl *BaseProperty) error {
+	if state == "properties" {
+		cal.CalendarProperties = append(cal.CalendarProperties, CalendarProperty{*cl})
+		return nil
+	}
 	return ErrExpectedBeginOrEnd
+}
+
+// StrictUnknownCalendarPropertyHandler rejects unknown calendar properties in
+// the properties state unless they are experimental X- properties, and rejects
+// calendar properties appearing after components.
+func StrictUnknownCalendarPropertyHandler(cal *Calendar, state string, cl *BaseProperty) error {
+	if state == "components" {
+		return ErrExpectedBeginOrEnd
+	}
+	if !hasASCIITokenPrefix(cl.IANAToken, "X-") {
+		return fmt.Errorf("%w %q", ErrUnknownCalendarProperty, cl.IANAToken)
+	}
+	cal.CalendarProperties = append(cal.CalendarProperties, CalendarProperty{*cl})
+	return nil
 }
 
 // CalendarStream reads content lines from an iCalendar stream. The reader

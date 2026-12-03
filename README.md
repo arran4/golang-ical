@@ -425,4 +425,101 @@ e.SetProperty(ics.ComponentPropertyDtEnd, "20240611T100000", ics.WithTZID("Ameri
 
 ## Example programs
 
-More complete programs can be found in the `examples` directory.
+More complete programs can be found in the `examples` directory and runnable Go examples in [example_test.go](example_test.go).
+
+## Interpreting calendar dates and times
+
+By default, floating `DATE-TIME` (`20240601T090000`) and civil `DATE` (`20240601`) values fall back to `time.Local` when resolved to `time.Time`. You can override that fallback at parse time, calendar/component level, or per getter call without mutating the underlying property:
+
+```go
+ny, err := time.LoadLocation("America/New_York")
+if err != nil { /* handle error */ }
+cal, err := ics.ParseCalendarWithOptions(r, ics.WithFallbackLocation(ny))
+if err != nil { /* handle error */ }
+event := cal.Events()[0] // assuming the calendar contains an event
+start, err := event.GetStartAt()                         // uses America/New_York for floating/DATE
+startUTC, err := event.GetStartAtWithOptions(time.UTC)   // per-call override
+
+// Inspect native RFC 5545 temporal kind (CivilDate, FloatingDateTime, UTCDateTime, ZonedDateTime):
+tv, err := event.GetTemporalProperty(ics.ComponentPropertyDtStart)
+```
+
+Use `SetStartAtInLocation`, `SetEndAtInLocation`, `SetDueAtInLocation`, `SetStartAtFloating`, `SetEndAtFloating`, and `SetDueAtFloating` when you want explicit `TZID` or floating output instead of the legacy UTC setters.
+
+## Checking event intervals
+
+Evaluate event intervals and occupancy using RFC 5545 §3.6.1 half-open `[Start, End)` semantics:
+
+```go
+dur, err := ics.ParseDuration("P1DT2H")
+err = event.SetDurationValue(dur) // use ics.WithReplaceEnd(true) if DTEND is present
+
+interval, err := event.Interval()
+active, err := event.IsDuring(pointInTime)
+activeBaseOnly, err := event.IsDuring(pointInTime, ics.BaseOccurrenceOnly(true))
+```
+
+`IsDuring` evaluates the event's base interval and explicit `RDATE`/`EXDATE` occurrences, including occurrence-specific `PERIOD` durations. It does not expand `RRULE` or legacy `EXRULE` itself: supply a `RecurrenceEvaluator`, or explicitly use `BaseOccurrenceOnly(true)` to ignore recurrence properties. Without either, recurrence evaluation returns `ErrRecurrenceEvaluationUnsupported`. Calendar-wide detached-instance overrides are not evaluated by this event-level helper.
+
+### Reading recurrence dates and periods
+
+Access structured `RDATE` and `EXDATE` entries (`DateOccurrence`, `DateTimeOccurrence`, `ExplicitPeriod`, `DurationPeriod`) via `GetRDateValues` / `GetExDateValues`, while `GetRDates()` / `GetExDates()` continue returning start times cleanly even for malformed `PERIOD` tails.
+
+## Handling unfamiliar calendar content
+
+Recognized calendar properties and `X-` extensions may appear after components in real-world feeds. The default parser accepts these; custom handlers can control unfamiliar or misplaced content:
+
+- `ics.WithUnknownPropertyHandler` / `ics.AcceptKnownCalendarPropertyHandler` / `ics.StrictUnknownCalendarPropertyHandler`
+- `ics.WithUnknownComponentPropertyHandler` / `ics.SkipUnknownComponentPropertyHandler` / `ics.StrictUnknownComponentPropertyHandler`
+- `ics.WithUnknownComponentHandler` / `ics.SkipUnknownComponentHandler` / `ics.StrictUnknownComponentHandler`
+
+## Matching property and parameter identifiers
+
+Property names, parameter names, `VALUE` data types, `RRULE` tokens, and `PERIOD` identifiers are matched ASCII case-insensitively while preserving original casing for round-trips. Use `BaseProperty.ResolveValueType` for custom ambiguity policies.
+
+## Choosing serialization and recovery policies
+
+Default `ToText` and `Serialize` preserve existing byte behavior for backward compatibility. Opt into stricter RFC 5545 / RFC 6868 output per call:
+
+```go
+// Standards bundle: CRLF line endings, RejectInvalidChars, CR/CRLF -> \n, and RFC 6868 parameters (^n, ^^, ^')
+var buf strings.Builder
+if err := cal.SerializeTo(&buf, ics.WithStandardsSerialization()); err != nil {
+    // Handle the error; discard the buffer if serialization fails.
+}
+
+// Or configure policies individually (including contextual recovery with InvalidCharContext):
+escaped, err := ics.ToTextWithOptions(rawText,
+    ics.WithInvalidCharHandler(ics.StripInvalidChars), // or RejectInvalidChars / ReplaceInvalidChars("?")
+    ics.WithNormalizeLineBreaks(true),
+)
+
+// Contextual recovery inspects PropertyName, ParameterName, ValueIndex, ValueType, and EncodingContext:
+var customOut strings.Builder
+err = cal.SerializeTo(&customOut, ics.WithInvalidCharHandler(func(ctx ics.InvalidCharContext) (string, error) {
+    if ctx.PropertyName == "DESCRIPTION" {
+        return "?", nil
+    }
+    return "", ics.ErrDisallowedControlChar
+}))
+
+// Parse & round-trip RFC 6868 parameters:
+cal, err := ics.ParseCalendarWithOptions(r, ics.WithRFC6868Parameters(true))
+```
+
+## Formatting and validating recurrence rules
+
+`RecurrenceRule.String()` converts non-UTC `UNTIL` instants to UTC (`Z`) while preserving `UntilDateOnly` (`YYYYMMDD`). Use `ParseRecurrenceRuleWithTemporal` to inspect the native `UNTIL` form (`CivilDate`, `FloatingDateTime`, or `UTCDateTime`), and use `RecurrenceRule.StringForStart(startTemporalValue, ...)` with `WithOriginalUntil(untilTV)` to validate against `DTSTART` and component context (including requiring UTC `UNTIL` on `STANDARD` and `DAYLIGHT` observances) or apply an explicit `UntilResolver` (`PreserveUntil`, `ConvertUnambiguousUntil`, `ResolveUntilInStartLocation`, or `ResolveUntilInLocation`).
+
+Use `ValidateRecurrenceRuleString` for standalone grammar checks, `ValidateRecurrenceRuleContext` / `ValidateComponentRecurrence` for `DTSTART` and component compatibility, and `CheckRecurrenceRuleSupport` (or `StrictRecurrenceRule(true)`) to detect unsupported extensions such as RFC 7529 `RSCALE` and `SKIP`.
+
+The legacy `RecurrenceRule` fields lose the floating versus UTC distinction for a DATE-TIME `UNTIL`. Keep the original temporal value when that distinction matters. A resolver may preserve a mismatch with `DTSTART` when its output is a valid standalone DATE or DATE-TIME.
+
+Calendar parsing and serialization retain the original RRULE text, including extensions. Permissive typed interpretation ignores extension parts and can fail on values such as a leap-month `BYMONTH=5L`. The grammar checker applies the numeric syntax rules for non-Gregorian `RSCALE` values without validating calendar-specific ranges. Native RRULE expansion is outside the scope of these helpers.
+
+## Design principles
+
+- Existing behaviour, backward compatibility and RFC compliance.
+- Text-oriented storage and meaningful round-trip preservation.
+- Configurability, composability and optional typed interpretation.
+- Simple, idiomatic Go.

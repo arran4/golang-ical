@@ -117,31 +117,49 @@ func WithRSVP(b bool) PropertyParameter {
 }
 
 func trimUT8StringUpTo(maxLength int, s string) string {
+	if s == "" {
+		return ""
+	}
+	if maxLength <= 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		return s[:size]
+	}
+
 	length := 0
 	lastWordBoundary := -1
 	var lastRune rune
-	for i, r := range s {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if size == 0 {
+			break
+		}
 		if r == ' ' || r == '<' {
 			lastWordBoundary = i
 		} else if lastRune == '>' {
 			lastWordBoundary = i
 		}
 		lastRune = r
-		newLength := length + utf8.RuneLen(r)
-		if newLength > maxLength {
+		if i+size > maxLength {
 			break
 		}
-		length = newLength
+		length = i + size
+		i += size
 	}
 	if lastWordBoundary > 0 {
 		return s[:lastWordBoundary]
 	}
-
+	if length == 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		return s[:size]
+	}
 	return s[:length]
 }
 
 func (bp *BaseProperty) parameterValue(param Parameter) (string, error) {
-	v, ok := bp.ICalParameters[string(param)]
+	v, ok, err := lookupParameterValues(bp.ICalParameters, param, AmbiguityPreferCanonical, nil)
+	if err != nil {
+		return "", err
+	}
 	if !ok || len(v) == 0 {
 		return "", fmt.Errorf("parameter %q not found in property", param)
 	}
@@ -152,55 +170,40 @@ func (bp *BaseProperty) parameterValue(param Parameter) (string, error) {
 }
 
 func (bp *BaseProperty) GetValueType() ValueDataType {
-	for k, v := range bp.ICalParameters {
-		if Parameter(k) == ParameterValue && len(v) == 1 {
-			return ValueDataType(v[0])
-		}
-	}
-
-	// defaults from spec if unspecified
-	switch Property(bp.IANAToken) {
-	default:
-		fallthrough
-	case PropertyCalscale, PropertyMethod, PropertyProductId, PropertyVersion, PropertyCategories, PropertyClass,
-		PropertyComment, PropertyDescription, PropertyLocation, PropertyResources, PropertyStatus, PropertySummary,
-		PropertyTransp, PropertyTzid, PropertyTzname, PropertyContact, PropertyRelatedTo, PropertyUid, PropertyAction,
-		PropertyRequestStatus:
-		return ValueDataTypeText
-
-	case PropertyAttach, PropertyTzurl, PropertyUrl, PropertySource:
-		return ValueDataTypeUri
-
-	case PropertyGeo:
-		return ValueDataTypeFloat
-
-	case PropertyPercentComplete, PropertyPriority, PropertyRepeat, PropertySequence:
-		return ValueDataTypeInteger
-
-	case PropertyCompleted, PropertyDtend, PropertyDue, PropertyDtstart, PropertyRecurrenceId, PropertyExdate,
-		PropertyRdate, PropertyCreated, PropertyDtstamp, PropertyLastModified:
-		return ValueDataTypeDateTime
-
-	case PropertyDuration, PropertyTrigger:
-		return ValueDataTypeDuration
-
-	case PropertyFreebusy:
-		return ValueDataTypePeriod
-
-	case PropertyTzoffsetfrom, PropertyTzoffsetto:
-		return ValueDataTypeUtcOffset
-
-	case PropertyAttendee, PropertyOrganizer:
-		return ValueDataTypeCalAddress
-
-	case PropertyRrule:
-		return ValueDataTypeRecur
-	}
+	dt, _ := resolveValueType(bp.ICalParameters, bp.IANAToken, AmbiguityPreferCanonical, nil)
+	return dt
 }
 
 func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConfiguration) error {
+	if serialConfig == nil {
+		serialConfig = defaultSerializationOptions()
+	}
+	codec := serialConfig.parameterCodec
+	if codec == nil {
+		codec = LegacyParameterCodec{}
+	}
+
+	resolvedVT, err := resolveValueType(bp.ICalParameters, bp.IANAToken, serialConfig.ambiguityPolicy, serialConfig.parameterResolver)
+	if err != nil {
+		return fmt.Errorf("property %s value type: %w", bp.IANAToken, err)
+	}
+
+	handler := serialConfig.invalidCharHandler
+	propName := bp.IANAToken
+	if handler != nil {
+		propName, err = sanitizeStructuralIdentifier(bp.IANAToken, InvalidCharContext{
+			Property:     bp,
+			PropertyName: bp.IANAToken,
+			ValueType:    resolvedVT,
+			Context:      EncodingContextPropertyName,
+		}, handler)
+		if err != nil {
+			return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
+		}
+	}
+
 	var b strings.Builder
-	b.WriteString(bp.IANAToken)
+	b.WriteString(propName)
 
 	var keys []string
 	for k := range bp.ICalParameters {
@@ -208,35 +211,72 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
+		paramName := k
+		if handler != nil {
+			paramName, err = sanitizeStructuralIdentifier(k, InvalidCharContext{
+				Property:      bp,
+				PropertyName:  bp.IANAToken,
+				ParameterName: k,
+				ValueType:     resolvedVT,
+				Context:       EncodingContextParameterName,
+			}, handler)
+			if err != nil {
+				return fmt.Errorf("property %s parameter %s serialization: %w", bp.IANAToken, k, err)
+			}
+		}
 		vs := bp.ICalParameters[k]
 		b.WriteByte(';')
-		b.WriteString(k)
+		b.WriteString(paramName)
 		b.WriteByte('=')
 		for vi, v := range vs {
 			v = serializeTZIDValue(serialConfig, k, v)
 			if vi > 0 {
 				b.WriteByte(',')
 			}
-			if Parameter(k).IsQuoted() {
-				v = quotedValueString(v)
-				b.WriteString(v)
-			} else {
-				v = escapeValueString(v)
-				b.WriteString(v)
+			encoded, err := encodeParamValueWithContext(v, bp, k, vi, resolvedVT, Parameter(k).IsQuoted(), codec, handler)
+			if err != nil {
+				return fmt.Errorf("property %s parameter %s serialization: %w", bp.IANAToken, k, err)
 			}
+			if handler != nil && ParameterValue.Matches(k) {
+				if err := checkEncodedValueParameterConsistency(v, encoded, codec, resolvedVT); err != nil {
+					return fmt.Errorf("property %s parameter %s serialization: %w", bp.IANAToken, k, err)
+				}
+			}
+			b.WriteString(encoded)
 		}
 	}
 	b.WriteByte(':')
 	propertyValue := bp.Value
-	if bp.IANAToken == string(PropertyTzid) {
+	if PropertyTzid.Matches(bp.IANAToken) {
 		propertyValue = serializeTZIDValue(serialConfig, string(ParameterTzid), propertyValue)
 	}
-	if bp.GetValueType() == ValueDataTypeText && !bp.isTextList() {
-		propertyValue = ToText(propertyValue)
+	baseCtx := InvalidCharContext{
+		Property:     bp,
+		PropertyName: bp.IANAToken,
+		ValueType:    resolvedVT,
+	}
+	switch {
+	case resolvedVT == ValueDataTypeText && !bp.isTextList():
+		propertyValue, err = serializeTextValueWithContext(propertyValue, baseCtx, handler, serialConfig.normalizeLineBreaks)
+		if err != nil {
+			return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
+		}
+	case resolvedVT == ValueDataTypeText && bp.isTextList():
+		propertyValue, err = sanitizeTextListValueWithContext(propertyValue, baseCtx, handler, serialConfig.normalizeLineBreaks)
+		if err != nil {
+			return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
+		}
+	default:
+		if handler != nil {
+			propertyValue, err = sanitizeNonTextValueWithContext(propertyValue, baseCtx, handler)
+			if err != nil {
+				return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
+			}
+		}
 	}
 	b.WriteString(propertyValue)
 	r := b.String()
-	if len(r) > serialConfig.MaxLength {
+	if serialConfig.MaxLength > 0 && len(r) > serialConfig.MaxLength {
 		l := trimUT8StringUpTo(serialConfig.MaxLength, r)
 		_, err := io.WriteString(w, l+serialConfig.NewLine)
 		if err != nil {
@@ -244,8 +284,12 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 		}
 		r = r[len(l):]
 
-		for len(r) > serialConfig.MaxLength-1 {
-			l := trimUT8StringUpTo(serialConfig.MaxLength-1, r)
+		contMax := serialConfig.MaxLength - 1
+		if contMax < 1 {
+			contMax = 1
+		}
+		for len(r) > contMax {
+			l := trimUT8StringUpTo(contMax, r)
 			_, err = io.WriteString(w, " "+l+serialConfig.NewLine)
 			if err != nil {
 				return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
@@ -257,7 +301,7 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 			return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
 		}
 	}
-	_, err := io.WriteString(w, r+serialConfig.NewLine)
+	_, err = io.WriteString(w, r+serialConfig.NewLine)
 	if err != nil {
 		return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
 	}
@@ -268,7 +312,7 @@ func serializeTZIDValue(serialConfig *SerializationConfiguration, key, value str
 	if serialConfig == nil || serialConfig.timezoneMapper == nil {
 		return value
 	}
-	if Parameter(key) != ParameterTzid {
+	if !ParameterTzid.Matches(key) {
 		return value
 	}
 	loc, err := time.LoadLocation(value)
@@ -282,35 +326,175 @@ func serializeTZIDValue(serialConfig *SerializationConfiguration, key, value str
 }
 
 func escapeValueString(v string) string {
-	changed := 0
-	result := ""
-	for i, r := range v {
-		switch r {
-		case ',', '"', ';', ':', '\\', '\'':
-			result = result + v[changed:i] + "\\" + string(r)
-			changed = i + 1
+	s, _ := escapeValueStringWithContext(v, InvalidCharContext{Context: EncodingContextParameterValue}, nil)
+	return s
+}
+
+func escapeValueStringWithContext(v string, baseCtx InvalidCharContext, handler InvalidCharHandler) (string, error) {
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(v); {
+		r, size := utf8.DecodeRuneInString(v[i:])
+		if r == utf8.RuneError && size == 1 {
+			if handler != nil {
+				ctx := baseCtx
+				ctx.Context = EncodingContextParameterValue
+				ctx.Rune = utf8.RuneError
+				ctx.Byte = v[i]
+				ctx.Offset = i
+				rep, err := handler(ctx)
+				if err != nil {
+					return "", err
+				}
+				if !changed {
+					b.Grow(len(v))
+					b.WriteString(v[:i])
+					changed = true
+				}
+				if rep == string([]byte{v[i]}) {
+					b.WriteByte(v[i])
+				} else {
+					encRep, _, err := sanitizeAndEncodeParamReplacement(rep, false, ctx)
+					if err != nil {
+						return "", err
+					}
+					b.WriteString(encRep)
+				}
+			} else if changed {
+				b.WriteByte(v[i])
+			}
+			i++
+			continue
 		}
+		switch {
+		case r == ',', r == '"', r == ';', r == ':', r == '\\', r == '\'':
+			if !changed {
+				b.Grow(len(v) + 4)
+				b.WriteString(v[:i])
+				changed = true
+			}
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case isRFC5545Control(r) && handler != nil:
+			ctx := baseCtx
+			ctx.Context = EncodingContextParameterValue
+			ctx.Rune = r
+			ctx.Byte = byte(r)
+			ctx.Offset = i
+			rep, err := handler(ctx)
+			if err != nil {
+				return "", err
+			}
+			if !changed {
+				b.Grow(len(v))
+				b.WriteString(v[:i])
+				changed = true
+			}
+			if rep == string(r) {
+				b.WriteRune(r)
+			} else {
+				encRep, _, err := sanitizeAndEncodeParamReplacement(rep, false, ctx)
+				if err != nil {
+					return "", err
+				}
+				b.WriteString(encRep)
+			}
+		default:
+			if changed {
+				b.WriteString(v[i : i+size])
+			}
+		}
+		i += size
 	}
-	if changed == 0 {
-		return v
+	if !changed {
+		return v, nil
 	}
-	return result + v[changed:]
+	return b.String(), nil
 }
 
 func quotedValueString(v string) string {
-	changed := 0
-	result := ""
-	for i, r := range v {
-		switch r {
-		case '"', '\\':
-			result = result + v[changed:i] + "\\" + string(r)
-			changed = i + 1
+	s, _ := quotedValueStringWithContext(v, InvalidCharContext{Context: EncodingContextParameterValue}, nil)
+	return s
+}
+
+func quotedValueStringWithContext(v string, baseCtx InvalidCharContext, handler InvalidCharHandler) (string, error) {
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(v); {
+		r, size := utf8.DecodeRuneInString(v[i:])
+		if r == utf8.RuneError && size == 1 {
+			if handler != nil {
+				ctx := baseCtx
+				ctx.Context = EncodingContextParameterValue
+				ctx.Rune = utf8.RuneError
+				ctx.Byte = v[i]
+				ctx.Offset = i
+				rep, err := handler(ctx)
+				if err != nil {
+					return "", err
+				}
+				if !changed {
+					b.Grow(len(v))
+					b.WriteString(v[:i])
+					changed = true
+				}
+				if rep == string([]byte{v[i]}) {
+					b.WriteByte(v[i])
+				} else {
+					if err := validateNoDisallowedControls(rep, ctx); err != nil {
+						return "", err
+					}
+					b.WriteString(strings.ReplaceAll(strings.ReplaceAll(rep, `\`, `\\`), `"`, `\"`))
+				}
+			} else if changed {
+				b.WriteByte(v[i])
+			}
+			i++
+			continue
 		}
+		switch {
+		case r == '"', r == '\\':
+			if !changed {
+				b.Grow(len(v) + 4)
+				b.WriteString(v[:i])
+				changed = true
+			}
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case isRFC5545Control(r) && handler != nil:
+			ctx := baseCtx
+			ctx.Context = EncodingContextParameterValue
+			ctx.Rune = r
+			ctx.Byte = byte(r)
+			ctx.Offset = i
+			rep, err := handler(ctx)
+			if err != nil {
+				return "", err
+			}
+			if !changed {
+				b.Grow(len(v))
+				b.WriteString(v[:i])
+				changed = true
+			}
+			if rep == string(r) {
+				b.WriteRune(r)
+			} else {
+				if err := validateNoDisallowedControls(rep, ctx); err != nil {
+					return "", err
+				}
+				b.WriteString(strings.ReplaceAll(strings.ReplaceAll(rep, `\`, `\\`), `"`, `\"`))
+			}
+		default:
+			if changed {
+				b.WriteString(v[i : i+size])
+			}
+		}
+		i += size
 	}
-	if changed == 0 {
-		return `"` + v + `"`
+	if !changed {
+		return `"` + v + `"`, nil
 	}
-	return `"` + result + v[changed:] + `"`
+	return `"` + b.String() + `"`, nil
 }
 
 type IANAProperty struct {
@@ -357,6 +541,34 @@ type PropertyParser func(rawLine ContentLine) (*BaseProperty, error)
 // names are retained, but parsed values may be decoded.
 func ParseProperty(contentLine ContentLine) (*BaseProperty, error) {
 	return parseProperty(contentLine)
+}
+
+// ParsePropertyWithOptions parses one unfolded content line with optional
+// ParameterCodecOption, ParameterValueCodec, AmbiguityPolicy, or
+// ParameterResolver configuration.
+func ParsePropertyWithOptions(contentLine ContentLine, ops ...any) (*BaseProperty, error) {
+	var codec ParameterValueCodec
+	policy := AmbiguityPreferCanonical
+	var resolver ParameterResolver
+	for i, op := range ops {
+		switch v := op.(type) {
+		case nil:
+			continue
+		case ParameterCodecOption:
+			codec = v.codec
+		case ParameterValueCodec:
+			codec = v
+		case AmbiguityPolicy:
+			policy = v
+		case ParameterResolver:
+			resolver = v
+		case func(Parameter, map[string][]string) (string, []string, error):
+			resolver = ParameterResolver(v)
+		default:
+			return nil, fmt.Errorf("%w: %w %d: %T", ErrInvalidOpArg, ErrorUnsupportedOptionalArgument, i, op)
+		}
+	}
+	return parsePropertyWithOptions(contentLine, codec, policy, resolver)
 }
 
 // SkipPropertyParser is an alternative to the default strict parser path used by ParseCalendar and ParseComponent.
@@ -417,6 +629,10 @@ func FallbackParser(fallback PropertyParser, fallbacks ...PropertyParser) Proper
 }
 
 func parseProperty(contentLine ContentLine) (*BaseProperty, error) {
+	return parsePropertyWithOptions(contentLine, nil, AmbiguityPreferCanonical, nil)
+}
+
+func parsePropertyWithOptions(contentLine ContentLine, codec ParameterValueCodec, policy AmbiguityPolicy, resolver ParameterResolver) (*BaseProperty, error) {
 	r := &BaseProperty{
 		ICalParameters: map[string][]string{},
 	}
@@ -433,12 +649,12 @@ func parseProperty(contentLine ContentLine) (*BaseProperty, error) {
 		}
 		switch rune(contentLine[p]) {
 		case ':':
-			return parsePropertyValue(r, string(contentLine), p+1), nil
+			return parsePropertyValueWithPolicy(r, string(contentLine), p+1, policy, resolver)
 		case ';':
 			var np int
 			var err error
 			t := r.IANAToken
-			r, np, err = parsePropertyParam(r, string(contentLine), p+1)
+			r, np, err = parsePropertyParamWithCodec(r, string(contentLine), p+1, codec)
 			if err != nil {
 				return nil, fmt.Errorf("%w %s: %w", ErrParsingProperty, t, err)
 			}
@@ -452,7 +668,7 @@ func parseProperty(contentLine ContentLine) (*BaseProperty, error) {
 	}
 }
 
-func parsePropertyParam(r *BaseProperty, contentLine string, p int) (*BaseProperty, int, error) {
+func parsePropertyParamWithCodec(r *BaseProperty, contentLine string, p int, codec ParameterValueCodec) (*BaseProperty, int, error) {
 	tokenPos := propertyParamNameReg.FindIndex([]byte(contentLine[p:]))
 	if tokenPos == nil {
 		return nil, p, nil
@@ -474,7 +690,7 @@ func parsePropertyParam(r *BaseProperty, contentLine string, p int) (*BaseProper
 			return nil, p, nil
 		}
 		var err error
-		v, p, err = parsePropertyParamValue(contentLine, p)
+		v, p, err = parsePropertyParamValueWithCodec(contentLine, p, codec)
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: %w %s in %s", ErrParse, err, k, r.IANAToken)
 		}
@@ -493,34 +709,18 @@ func parsePropertyParam(r *BaseProperty, contentLine string, p int) (*BaseProper
 
 // parsePropertyParamValue parses a parameter value using the current quoting
 // and legacy backslash handling. RFC 5545 section 3.2 defines the parameter
-// grammar; RFC 6868 defines caret encoding, which is not implemented here.
+// grammar; RFC 6868 defines caret encoding, which is selected via
+// RFC6868ParameterCodec.
 func parsePropertyParamValue(s string, p int) (string, int, error) {
-	/*
-	   quoted-string = DQUOTE *QSAFE-CHAR DQUOTE
+	return parsePropertyParamValueWithCodec(s, p, nil)
+}
 
-	   QSAFE-CHAR    = WSP / %x21 / %x23-7E / NON-US-ASCII
-	   ; Any character except CONTROL and DQUOTE
+func parsePropertyParamValueWithCodec(s string, p int, codec ParameterValueCodec) (string, int, error) {
+	useLegacy := codec == nil
+	if _, ok := codec.(LegacyParameterCodec); ok {
+		useLegacy = true
+	}
 
-	   SAFE-CHAR     = WSP / %x21 / %x23-2B / %x2D-39 / %x3C-7E
-	                 / NON-US-ASCII
-	   ; Any character except CONTROL, DQUOTE, ";", ":", ","
-
-	   text       = *(TSAFE-CHAR / ":" / DQUOTE / ESCAPED-CHAR)
-	   ; Folded according to description above
-
-	   ESCAPED-CHAR = "\\" / "\;" / "\," / "\N" / "\n")
-	      ; \\ encodes \, \N or \n encodes newline
-	      ; \; encodes ;, \, encodes ,
-
-	   TSAFE-CHAR = %x20-21 / %x23-2B / %x2D-39 / %x3C-5B
-	                %x5D-7E / NON-US-ASCII
-	      ; Any character except CTLs not needed by the current
-	      ; character set, DQUOTE, ";", ":", "\", ","
-
-	   CONTROL       = %x00-08 / %x0A-1F / %x7F
-	   ; All the controls except HTAB
-
-	*/
 	r := make([]byte, 0, len(s))
 	quoted := false
 	done := false
@@ -533,12 +733,14 @@ func parsePropertyParamValue(s string, p int) (string, int, error) {
 			0x1C, 0x1D, 0x1E, 0x1F:
 			return "", 0, fmt.Errorf("%w:%d in property param value", ErrUnexpectedASCIIChar, s[p])
 		case '\\':
-			if p+2 >= len(s) {
-				return "", 0, ErrUnexpectedParamValueLength
+			if useLegacy {
+				if p+2 >= len(s) {
+					return "", 0, ErrUnexpectedParamValueLength
+				}
+				r = append(r, []byte(FromText(string(s[p+1:p+2])))...)
+				p++
+				continue
 			}
-			r = append(r, []byte(FromText(string(s[p+1:p+2])))...)
-			p++
-			continue
 		case ';', ':', ',':
 			if !quoted {
 				done = true
@@ -558,19 +760,31 @@ func parsePropertyParamValue(s string, p int) (string, int, error) {
 		}
 		r = append(r, s[p])
 	}
-	return string(r), p, nil
+	raw := string(r)
+	if !useLegacy {
+		decoded, err := codec.Decode(raw)
+		if err != nil {
+			return "", 0, err
+		}
+		return decoded, p, nil
+	}
+	return raw, p, nil
 }
 
-func parsePropertyValue(r *BaseProperty, contentLine string, p int) *BaseProperty {
+func parsePropertyValueWithPolicy(r *BaseProperty, contentLine string, p int, policy AmbiguityPolicy, resolver ParameterResolver) (*BaseProperty, error) {
 	tokenPos := propertyValueTextReg.FindIndex([]byte(contentLine[p:]))
 	if tokenPos == nil {
-		return nil
+		return nil, nil
 	}
 	r.Value = contentLine[p : p+tokenPos[1]]
-	if r.GetValueType() == ValueDataTypeText && !r.isTextList() {
+	vt, err := resolveValueType(r.ICalParameters, r.IANAToken, policy, resolver)
+	if err != nil {
+		return nil, err
+	}
+	if vt == ValueDataTypeText && !r.isTextList() {
 		r.Value = FromText(r.Value)
 	}
-	return r
+	return r, nil
 }
 
 // isTextList reports whether the property's value is a comma-separated list
@@ -578,7 +792,7 @@ func parsePropertyValue(r *BaseProperty, contentLine string, p int) *BasePropert
 // with escaped commas inside the values, so it is kept in its escaped form.
 func (bp *BaseProperty) isTextList() bool {
 	// Property names are case-insensitive (RFC 5545 section 3.1).
-	switch Property(strings.ToUpper(bp.IANAToken)) {
+	switch Property(upperASCIIToken(bp.IANAToken)) {
 	case PropertyCategories, PropertyResources:
 		return true
 	}
@@ -593,9 +807,9 @@ var textEscaper = strings.NewReplacer(
 )
 
 // ToText escapes backslash, semicolon, comma and LF for TEXT values.
-// RFC 5545 section 3.3.11 also specifies escaped CRLF; this implementation
-// does not normalize CR or CRLF. Use ordinary unescaped text with scalar TEXT
-// setters; category/resource list values have separate handling.
+// It preserves existing control characters and CR/CRLF bytes verbatim for
+// backward compatibility; use ToTextWithOptions for control-character
+// sanitization or CR/CRLF normalization.
 func ToText(s string) string {
 	return textEscaper.Replace(s)
 }

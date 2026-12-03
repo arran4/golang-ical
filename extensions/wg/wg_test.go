@@ -1,9 +1,9 @@
 package wg
 
 import (
+	ical "github.com/arran4/golang-ical"
 	"strings"
 	"testing"
-	ical "github.com/arran4/golang-ical"
 )
 
 func TestWgProperties(t *testing.T) {

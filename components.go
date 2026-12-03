@@ -34,9 +34,10 @@ var (
 // Each component begins with a "BEGIN" content line and ends with "END" as
 // defined in RFC 5545 section 3.4.
 type ComponentBase struct {
-	Properties     []IANAProperty
-	Components     []Component
-	timezoneMapper TimezoneMapper
+	Properties       []IANAProperty
+	Components       []Component
+	timezoneMapper   TimezoneMapper
+	fallbackLocation *time.Location
 }
 
 func (cb *ComponentBase) UnknownPropertiesIANAProperties() []IANAProperty {
@@ -55,6 +56,14 @@ type timezoneMapperGetter interface {
 	getTimezoneMapper() TimezoneMapper
 }
 
+type fallbackLocationSetter interface {
+	setFallbackLocation(*time.Location)
+}
+
+type fallbackLocationGetter interface {
+	getFallbackLocation() *time.Location
+}
+
 func (cb *ComponentBase) setTimezoneMapper(mapper TimezoneMapper) {
 	cb.timezoneMapper = mapper
 	if mapper == nil {
@@ -71,6 +80,44 @@ func (cb *ComponentBase) getTimezoneMapper() TimezoneMapper {
 	return cb.timezoneMapper
 }
 
+func (cb *ComponentBase) setFallbackLocation(loc *time.Location) {
+	cb.fallbackLocation = loc
+	if loc == nil {
+		return
+	}
+	for _, child := range cb.Components {
+		if setter, ok := child.(fallbackLocationSetter); ok {
+			if getter, ok := child.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(loc)
+			}
+		}
+	}
+}
+
+func (cb *ComponentBase) getFallbackLocation() *time.Location {
+	return cb.fallbackLocation
+}
+
+// SetFallbackLocation sets the component-scoped fallback *time.Location for
+// interpreting floating DATE-TIME and civil DATE properties on this component
+// and child components that do not specify their own fallback.
+func (cb *ComponentBase) SetFallbackLocation(loc *time.Location) error {
+	if loc == nil {
+		return fmt.Errorf("%w: nil *time.Location", ErrInvalidOpArg)
+	}
+	cb.setFallbackLocation(loc)
+	return nil
+}
+
+// GetFallbackLocation returns the component's configured fallback location, or
+// nil when inherited/default behavior is active.
+func (cb *ComponentBase) GetFallbackLocation() *time.Location {
+	if cb == nil {
+		return nil
+	}
+	return cb.fallbackLocation
+}
+
 func (cb *ComponentBase) addComponent(c Component) {
 	if c == nil {
 		return
@@ -79,6 +126,13 @@ func (cb *ComponentBase) addComponent(c Component) {
 		if setter, ok := c.(timezoneMapperSetter); ok {
 			if getter, ok := c.(timezoneMapperGetter); !ok || getter.getTimezoneMapper() == nil {
 				setter.setTimezoneMapper(cb.timezoneMapper)
+			}
+		}
+	}
+	if cb.fallbackLocation != nil {
+		if setter, ok := c.(fallbackLocationSetter); ok {
+			if getter, ok := c.(fallbackLocationGetter); !ok || getter.getFallbackLocation() == nil {
+				setter.setFallbackLocation(cb.fallbackLocation)
 			}
 		}
 	}
@@ -115,53 +169,150 @@ func NewComponent(uniqueId string) ComponentBase {
 	}
 }
 
-// GetProperty returns the first exact token match, or nil. Use GetProperties
+// GetProperty returns the first exact token match, or the first ASCII
+// case-insensitive match if no exact match exists, or nil. Use GetProperties
 // for repeated properties. ComponentProperty cardinality helpers are incomplete.
 func (cb *ComponentBase) GetProperty(componentProperty ComponentProperty) *IANAProperty {
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
-			return &cb.Properties[i]
-		}
-	}
-	return nil
+	return cb.GetPropertyWithOptions(componentProperty)
 }
 
-// GetProperties returns all exact token matches in storage order.
+// GetPropertyWithOptions returns the first matching property using an optional
+// GetPropertyWithOptions returns the first matching property using an optional
+// IdentifierMatcher or ordered IdentifierMatchers (defaulting to exact match
+// first, then ASCII case-insensitive).
+func (cb *ComponentBase) GetPropertyWithOptions(componentProperty ComponentProperty, opts ...any) *IANAProperty {
+	stages := defaultFirstMatchStages
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		}
+	}
+	idx := findFirstMatchingIndex(cb.Properties, componentPropToken, string(componentProperty), stages)
+	if idx < 0 {
+		return nil
+	}
+	return &cb.Properties[idx]
+}
+
+func componentPropToken(p IANAProperty) string { return p.IANAToken }
+
+// GetProperties returns all ASCII case-insensitive token matches in storage order.
 // ComponentProperty.Singular and Multiple describe a subset of RFC rules.
 func (cb *ComponentBase) GetProperties(componentProperty ComponentProperty) []*IANAProperty {
-	var result []*IANAProperty
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
-			result = append(result, &cb.Properties[i])
+	return cb.GetPropertiesWithOptions(componentProperty)
+}
+
+// GetPropertiesWithOptions returns all matching properties using an optional
+// IdentifierMatcher or ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch).
+func (cb *ComponentBase) GetPropertiesWithOptions(componentProperty ComponentProperty, opts ...any) []*IANAProperty {
+	stages := defaultAllMatchStages
+	for _, opt := range opts {
+		switch v := opt.(type) {
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
 		}
+	}
+	indices := findAllMatchingIndices(cb.Properties, componentPropToken, string(componentProperty), stages)
+	if len(indices) == 0 {
+		return nil
+	}
+	result := make([]*IANAProperty, 0, len(indices))
+	for _, idx := range indices {
+		result = append(result, &cb.Properties[idx])
 	}
 	return result
 }
 
-// HasProperty returns true if a component property is in the component.
+// HasProperty returns true if a matching component property is in the component.
 func (cb *ComponentBase) HasProperty(componentProperty ComponentProperty) bool {
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(componentProperty) {
-			return true
-		}
-	}
-	return false
+	return cb.GetProperty(componentProperty) != nil
 }
 
-// SetProperty replaces the first match for the particular property you're setting, otherwise adds it. Please consider using:
-// ComponentProperty.Singular/ComponentProperty.Multiple to determine if AddProperty, SetProperty or ReplaceProperty is
-// more appropriate.
+// SetProperty replaces the first exact match (or first ASCII case-insensitive
+// match, preserving its existing IANAToken spelling) for the property, otherwise
+// adds it. Existing parameters on the matched property are replaced.
 func (cb *ComponentBase) SetProperty(property ComponentProperty, value string, params ...PropertyParameter) {
-	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken == string(property) {
-			cb.Properties[i].Value = value
-			cb.Properties[i].ICalParameters = map[string][]string{}
-			for _, p := range params {
-				k, v := p.KeyValue()
-				cb.Properties[i].ICalParameters[k] = v
+	cb.setPropertyWithOptions(property, value, defaultFirstMatchStages, false, false, params)
+}
+
+// SetPropertyWithOptions updates or adds a component property with optional
+// IdentifierMatcher, IdentifierMatchers, PropertyParameter, PreserveParametersOption,
+// and MergeParametersOption arguments.
+func (cb *ComponentBase) SetPropertyWithOptions(property ComponentProperty, value string, opts ...any) error {
+	stages := defaultFirstMatchStages
+	var preserve bool
+	var merge bool
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
 			}
-			return
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		case PreserveParametersOption:
+			preserve = bool(v)
+		case MergeParametersOption:
+			merge = bool(v)
+		default:
+			return fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
+	}
+	cb.setPropertyWithOptions(property, value, stages, preserve, merge, params)
+	return nil
+}
+
+func (cb *ComponentBase) setPropertyWithOptions(property ComponentProperty, value string, stages IdentifierMatchers, preserve bool, merge bool, params []PropertyParameter) {
+	target := string(property)
+	idx := findFirstMatchingIndex(cb.Properties, componentPropToken, target, stages)
+	if idx >= 0 {
+		cb.Properties[idx].Value = value
+		cb.Properties[idx].ICalParameters = applyPropertyParameters(cb.Properties[idx].ICalParameters, params, preserve, merge)
+		return
 	}
 	cb.AddProperty(property, value, params...)
 }
@@ -176,6 +327,32 @@ func (cb *ComponentBase) ReplaceProperty(property ComponentProperty, value strin
 	return removed
 }
 
+// ReplacePropertyWithOptions replaces all properties matching property under the
+// configured matching stages (defaulting to ASCIIIdentifierMatch) with a single
+// new property entry.
+func (cb *ComponentBase) ReplacePropertyWithOptions(property ComponentProperty, value string, opts ...any) ([]IANAProperty, error) {
+	var matchOpts []any
+	var params []PropertyParameter
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case PropertyParameter:
+			params = append(params, v)
+		case IdentifierMatcher, func(string, string) bool, IdentifierMatchers, []IdentifierMatcher:
+			matchOpts = append(matchOpts, v)
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	removed, err := cb.RemovePropertyWithOptions(property, matchOpts...)
+	if err != nil {
+		return nil, err
+	}
+	cb.AddProperty(property, value, params...)
+	return removed, nil
+}
+
 // AddProperty appends a property
 func (cb *ComponentBase) AddProperty(property ComponentProperty, value string, params ...PropertyParameter) {
 	r := IANAProperty{
@@ -186,26 +363,71 @@ func (cb *ComponentBase) AddProperty(property ComponentProperty, value string, p
 		},
 	}
 	for _, p := range params {
+		if p == nil {
+			continue
+		}
 		k, v := p.KeyValue()
 		r.ICalParameters[k] = v
 	}
 	cb.Properties = append(cb.Properties, r)
 }
 
-// RemoveProperty removes from the component all properties that is of a particular property type, returning an slice of
-// removed entities
+// RemoveProperty removes from the component all properties matching removeProp
+// (ASCII case-insensitively), returning a slice of removed entities.
 func (cb *ComponentBase) RemoveProperty(removeProp ComponentProperty) []IANAProperty {
+	return cb.RemovePropertyByFunc(removeProp, func(IANAProperty) bool {
+		return true
+	})
+}
+
+// RemovePropertyWithOptions removes matching properties using optional
+// IdentifierMatcher, ordered IdentifierMatchers (defaulting to ASCIIIdentifierMatch),
+// and filter predicates.
+func (cb *ComponentBase) RemovePropertyWithOptions(removeProp ComponentProperty, opts ...any) ([]IANAProperty, error) {
+	stages := defaultAllMatchStages
+	var predicate func(IANAProperty) bool
+	for i, opt := range opts {
+		switch v := opt.(type) {
+		case nil:
+			continue
+		case IdentifierMatcher:
+			if v != nil {
+				stages = IdentifierMatchers{v}
+			}
+		case func(string, string) bool:
+			if v != nil {
+				stages = IdentifierMatchers{IdentifierMatcher(v)}
+			}
+		case IdentifierMatchers:
+			if len(v) > 0 {
+				stages = v
+			}
+		case []IdentifierMatcher:
+			if len(v) > 0 {
+				stages = IdentifierMatchers(v)
+			}
+		case func(IANAProperty) bool:
+			predicate = v
+		default:
+			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
+		}
+	}
+	indices := findAllMatchingIndices(cb.Properties, componentPropToken, string(removeProp), stages)
+	matchedSet := make(map[int]bool, len(indices))
+	for _, idx := range indices {
+		matchedSet[idx] = true
+	}
 	var keptProperties []IANAProperty
 	var removedProperties []IANAProperty
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken != string(removeProp) {
+		if !matchedSet[i] || (predicate != nil && !predicate(cb.Properties[i])) {
 			keptProperties = append(keptProperties, cb.Properties[i])
 		} else {
 			removedProperties = append(removedProperties, cb.Properties[i])
 		}
 	}
 	cb.Properties = keptProperties
-	return removedProperties
+	return removedProperties, nil
 }
 
 // RemovePropertyByValue removes properties matching the given type and value.
@@ -216,13 +438,13 @@ func (cb *ComponentBase) RemovePropertyByValue(removeProp ComponentProperty, val
 	})
 }
 
-// RemovePropertyByFunc removes from the component all properties that has a particular property type and the function
-// remove returns true for
+// RemovePropertyByFunc removes from the component all properties that match
+// removeProp (ASCII case-insensitively) and for which remove returns true.
 func (cb *ComponentBase) RemovePropertyByFunc(removeProp ComponentProperty, remove func(p IANAProperty) bool) []IANAProperty {
 	var keptProperties []IANAProperty
 	var removedProperties []IANAProperty
 	for i := range cb.Properties {
-		if cb.Properties[i].IANAToken != string(removeProp) || !remove(cb.Properties[i]) {
+		if !removeProp.Matches(cb.Properties[i].IANAToken) || !remove(cb.Properties[i]) {
 			keptProperties = append(keptProperties, cb.Properties[i])
 		} else {
 			removedProperties = append(removedProperties, cb.Properties[i])
@@ -247,14 +469,20 @@ const (
 
 var timeStampVariations = regexp.MustCompile("^([0-9]{8})?([TZ])?([0-9]{6})?(Z)?$")
 
+// SetCreatedTime writes the timestamp in UTC (RFC 5545 section 3.8.7.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetCreatedTime(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyCreated, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
 
+// SetDtStampTime writes the timestamp in UTC (RFC 5545 section 3.8.7.2).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetDtStampTime(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyDtstamp, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
 
+// SetModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (cb *ComponentBase) SetModifiedAt(t time.Time, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
@@ -287,19 +515,176 @@ func (cb *ComponentBase) SetAllDayEndAt(t time.Time, params ...PropertyParameter
 	)
 }
 
+// SetStartAtInLocation formats t in loc and writes DTSTART with a TZID parameter
+// when loc is non-nil and not UTC (or writes UTC when loc is UTC). If loc is nil,
+// it falls back to t.Location() (or UTC if nil).
+func (cb *ComponentBase) SetStartAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	cb.setTimestampInLocation(ComponentPropertyDtStart, t, loc, params...)
+}
+
+// SetEndAtInLocation formats t in loc and writes DTEND with a TZID parameter
+// when loc is non-nil and not UTC (or writes UTC when loc is UTC).
+func (cb *ComponentBase) SetEndAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	cb.setTimestampInLocation(ComponentPropertyDtEnd, t, loc, params...)
+}
+
+// SetStartAtFloating formats t as a floating DATE-TIME (YYYYMMDDTHHMMSS without
+// Z or TZID).
+func (cb *ComponentBase) SetStartAtFloating(t time.Time, params ...PropertyParameter) {
+	cb.SetProperty(ComponentPropertyDtStart, t.Format(icalTimestampFormatLocal), params...)
+}
+
+// SetEndAtFloating formats t as a floating DATE-TIME (YYYYMMDDTHHMMSS without
+// Z or TZID).
+func (cb *ComponentBase) SetEndAtFloating(t time.Time, params ...PropertyParameter) {
+	cb.SetProperty(ComponentPropertyDtEnd, t.Format(icalTimestampFormatLocal), params...)
+}
+
+func (cb *ComponentBase) setTimestampInLocation(prop ComponentProperty, t time.Time, loc *time.Location, params ...PropertyParameter) {
+	if loc == nil {
+		loc = t.Location()
+	}
+	if loc == nil || loc == time.UTC {
+		filtered := make([]PropertyParameter, 0, len(params))
+		for _, p := range params {
+			if p == nil {
+				continue
+			}
+			k, _ := p.KeyValue()
+			if ParameterTzid.Matches(k) {
+				continue
+			}
+			filtered = append(filtered, p)
+		}
+		cb.SetProperty(prop, t.UTC().Format(icalTimestampFormatUtc), filtered...)
+		return
+	}
+	localT := t.In(loc)
+	allParams := make([]PropertyParameter, 0, len(params)+1)
+	hasTZID := false
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		k, _ := p.KeyValue()
+		if ParameterTzid.Matches(k) {
+			hasTZID = true
+		}
+		allParams = append(allParams, p)
+	}
+	if !hasTZID {
+		allParams = append(allParams, WithTZID(loc.String()))
+	}
+	cb.SetProperty(prop, localT.Format(icalTimestampFormatLocal), allParams...)
+}
+
+func validateTemporalParams(val TemporalValue, tzidExpected string, params []PropertyParameter) (hasValue bool, hasTZID bool, err error) {
+	wantType := val.ValueType()
+	for _, p := range params {
+		if p == nil {
+			continue
+		}
+		k, vs := p.KeyValue()
+		switch {
+		case ParameterValue.Matches(k):
+			hasValue = true
+			if len(vs) != 1 || canonicalValueDataType(vs[0]) != wantType {
+				return false, false, fmt.Errorf("%w: VALUE=%v contradicts %s temporal value", ErrInvalidOpArg, vs, wantType)
+			}
+		case ParameterTzid.Matches(k):
+			hasTZID = true
+			if tzidExpected == "" {
+				return false, false, fmt.Errorf("%w: TZID parameter is not allowed on %T", ErrInvalidOpArg, val)
+			}
+			if len(vs) != 1 || vs[0] != tzidExpected {
+				return false, false, fmt.Errorf("%w: TZID=%v contradicts ZonedDateTime TZID %q", ErrInvalidOpArg, vs, tzidExpected)
+			}
+		}
+	}
+	return hasValue, hasTZID, nil
+}
+
+// SetTemporalProperty serializes val to prop using canonical RFC 5545 formatting
+// (including VALUE=DATE for CivilDate and TZID for ZonedDateTime). It rejects
+// contradictory VALUE or TZID parameters before mutating the component.
+func (cb *ComponentBase) SetTemporalProperty(prop ComponentProperty, val TemporalValue, params ...PropertyParameter) error {
+	if val == nil {
+		return fmt.Errorf("%w: nil TemporalValue", ErrInvalidOpArg)
+	}
+
+	var tzid string
+	var appendValue bool
+	switch v := val.(type) {
+	case CivilDate:
+		appendValue = true
+	case *CivilDate:
+		if v == nil {
+			return fmt.Errorf("%w: nil CivilDate", ErrInvalidOpArg)
+		}
+		appendValue = true
+	case FloatingDateTime:
+	case *FloatingDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil FloatingDateTime", ErrInvalidOpArg)
+		}
+	case UTCDateTime:
+	case *UTCDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil UTCDateTime", ErrInvalidOpArg)
+		}
+	case ZonedDateTime:
+		tzid = v.TZID
+		if tzid == "" && v.Location != nil {
+			tzid = v.Location.String()
+		}
+	case *ZonedDateTime:
+		if v == nil {
+			return fmt.Errorf("%w: nil ZonedDateTime", ErrInvalidOpArg)
+		}
+		tzid = v.TZID
+		if tzid == "" && v.Location != nil {
+			tzid = v.Location.String()
+		}
+	default:
+		appendValue = val.ValueType() == ValueDataTypeDate
+	}
+
+	hasValue, hasTZID, err := validateTemporalParams(val, tzid, params)
+	if err != nil {
+		return err
+	}
+
+	allParams := make([]PropertyParameter, 0, len(params)+2)
+	allParams = append(allParams, params...)
+	if appendValue && !hasValue {
+		allParams = append(allParams, WithValue(string(ValueDataTypeDate)))
+	}
+	if tzid != "" && !hasTZID {
+		allParams = append(allParams, WithTZID(tzid))
+	}
+	cb.SetProperty(prop, val.String(), allParams...)
+	return nil
+}
+
 // SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
 // DTSTART using DTEND. It does not write DURATION. An error is returned when
-// neither boundary can be read. Use explicit properties for RFC 5545 DURATION.
+// neither boundary can be read. Use SetDurationStr for writing DURATION.
 func (cb *ComponentBase) SetDuration(d time.Duration) error {
+	return cb.SetDurationWithParameters(d)
+}
+
+// SetDurationWithParameters is the same as SetDuration but passes params to the
+// appropriate setter.
+func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...PropertyParameter) error {
 	startProp := cb.GetProperty(ComponentPropertyDtStart)
 	if startProp != nil {
 		t, err := cb.GetStartAt()
 		if err == nil {
 			v, _ := startProp.parameterValue(ParameterValue)
-			if v == string(ValueDataTypeDate) {
-				cb.SetAllDayEndAt(t.Add(d))
+			if equalASCIIToken(v, string(ValueDataTypeDate)) {
+				cb.SetAllDayEndAt(t.Add(d), params...)
 			} else {
-				cb.SetEndAt(t.Add(d))
+				cb.SetEndAt(t.Add(d), params...)
 			}
 			return nil
 		}
@@ -309,10 +694,10 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 		t, err := cb.GetEndAt()
 		if err == nil {
 			v, _ := endProp.parameterValue(ParameterValue)
-			if v == string(ValueDataTypeDate) {
-				cb.SetAllDayStartAt(t.Add(-d))
+			if equalASCIIToken(v, string(ValueDataTypeDate)) {
+				cb.SetAllDayStartAt(t.Add(-d), params...)
 			} else {
-				cb.SetStartAt(t.Add(-d))
+				cb.SetStartAt(t.Add(-d), params...)
 			}
 			return nil
 		}
@@ -320,100 +705,104 @@ func (cb *ComponentBase) SetDuration(d time.Duration) error {
 	return errors.New("start or end not yet defined")
 }
 
-func (cb *ComponentBase) GetEndAt() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyDtEnd, false)
+func (cb *ComponentBase) temporalOptions(ops ...any) []any {
+	out := make([]any, 0, len(ops)+2)
+	if cb.fallbackLocation != nil {
+		out = append(out, inheritedFallbackLocation{location: cb.fallbackLocation})
+	}
+	if cb.timezoneMapper != nil {
+		out = append(out, inheritedTimezoneMapper{mapper: cb.timezoneMapper})
+	}
+	out = append(out, ops...)
+	return out
 }
 
-func (cb *ComponentBase) getTimeProp(componentProperty ComponentProperty, expectAllDay bool) (time.Time, error) {
+// GetEndAt gets the date and time that the component finishes at.
+// By default floating DATE-TIME and DATE values use the component/calendar
+// fallback location or time.Local; explicit UTC and TZID values retain their
+// timezone. Use GetEndAtWithOptions to override fallback or mapping per call.
+func (cb *ComponentBase) GetEndAt() (time.Time, error) {
+	return cb.GetEndAtWithOptions()
+}
+
+// GetEndAtWithOptions parses DTEND with optional per-call *time.Location,
+// FallbackLocationOption, TimezoneMapper, StrictTemporalOption, or
+// TimeValueParser arguments.
+func (cb *ComponentBase) GetEndAtWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyDtEnd, false, ops...)
+}
+
+// getTimeProp extracts a date and (optionally if not expectAllDay) time from the specified property.
+func (cb *ComponentBase) getTimeProp(componentProperty ComponentProperty, expectAllDay bool, ops ...any) (time.Time, error) {
+	merged := cb.temporalOptions(ops...)
+	if _, err := parseTemporalOptions(merged...); err != nil {
+		return time.Time{}, err
+	}
 	timeProp := cb.GetProperty(componentProperty)
 	if timeProp == nil {
 		return time.Time{}, fmt.Errorf("%w: %s", ErrPropertyNotFound, componentProperty)
 	}
-
-	if cb.timezoneMapper != nil {
-		return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, cb.timezoneMapper)
-	}
-	return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay)
+	return parseTimeValue(timeProp.Value, timeProp.ICalParameters, expectAllDay, merged...)
 }
 
-// parseTimeValue parses a single iCal time value string with the given parameters.
-// This is the core time parsing logic shared by getTimeProp and multi-value time getters.
-func parseTimeValue(timeVal string, params map[string][]string, expectAllDay bool, ops ...any) (time.Time, error) {
-	matched := timeStampVariations.FindStringSubmatch(timeVal)
-	if matched == nil {
-		return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueNotMatched, timeVal)
+// GetTemporalProperty interprets prop as a typed TemporalValue (CivilDate,
+// FloatingDateTime, UTCDateTime, or ZonedDateTime) without mutating the
+// stored property.
+func (cb *ComponentBase) GetTemporalProperty(prop ComponentProperty, ops ...any) (TemporalValue, error) {
+	merged := cb.temporalOptions(ops...)
+	if _, err := parseTemporalOptions(merged...); err != nil {
+		return nil, err
 	}
-	tOrZGrp := matched[2]
-	zGrp := matched[4]
-	grp1len := len(matched[1])
-	grp3len := len(matched[3])
-
-	tzId, tzIdOk := params["TZID"]
-	var propLoc *time.Location
-	if tzIdOk {
-		if len(tzId) != 1 {
-			return time.Time{}, ErrExpectedOneTZID
-		}
-		var tzErr error
-		propLoc, tzErr = resolveTimezone(tzId[0], ops...)
-		if tzErr != nil {
-			return time.Time{}, tzErr
-		}
+	p := cb.GetProperty(prop)
+	if p == nil {
+		return nil, fmt.Errorf("%w: %s", ErrPropertyNotFound, prop)
 	}
-	dateStr := matched[1]
-
-	if expectAllDay {
-		if grp1len > 0 {
-			if tOrZGrp == "Z" || zGrp == "Z" {
-				return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
-			} else {
-				if propLoc == nil {
-					return time.ParseInLocation(icalDateFormatLocal, dateStr, time.Local)
-				} else {
-					return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
-				}
-			}
-		}
-
-		return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButUnsupportedAllDayTimeStamp, timeVal)
-	}
-
-	switch {
-	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "Z":
-		return time.ParseInLocation(icalTimestampFormatUtc, timeVal, time.UTC)
-	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "":
-		if propLoc == nil {
-			return time.ParseInLocation(icalTimestampFormatLocal, timeVal, time.Local)
-		} else {
-			return time.ParseInLocation(icalTimestampFormatLocal, timeVal, propLoc)
-		}
-	case grp1len > 0 && grp3len == 0 && tOrZGrp == "Z" && zGrp == "":
-		return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
-	case grp1len > 0 && grp3len == 0 && tOrZGrp == "" && zGrp == "":
-		if propLoc == nil {
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, time.Local)
-		} else {
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
-		}
-	}
-
-	return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButNotSupported, timeVal)
+	return ParseTemporalValue(&p.BaseProperty, merged...)
 }
 
+// GetStartAt returns DTSTART as a time.Time. Floating DATE-TIME and DATE values
+// use the component/calendar fallback location or time.Local by default.
 func (cb *ComponentBase) GetStartAt() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyDtStart, false)
+	return cb.GetStartAtWithOptions()
 }
 
+// GetStartAtWithOptions parses DTSTART with optional per-call *time.Location,
+// FallbackLocationOption, TimezoneMapper, StrictTemporalOption, or
+// TimeValueParser arguments.
+func (cb *ComponentBase) GetStartAtWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyDtStart, false, ops...)
+}
+
+// GetAllDayStartAt returns the start date of DTSTART as a time.Time.
 func (cb *ComponentBase) GetAllDayStartAt() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyDtStart, true)
+	return cb.GetAllDayStartAtWithOptions()
 }
 
+// GetAllDayStartAtWithOptions parses an all-day DTSTART with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetAllDayStartAtWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyDtStart, true, ops...)
+}
+
+// GetLastModifiedAt parses and returns LAST-MODIFIED as a time.Time.
 func (cb *ComponentBase) GetLastModifiedAt() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyLastModified, false)
+	return cb.GetLastModifiedAtWithOptions()
 }
 
+// GetLastModifiedAtWithOptions parses LAST-MODIFIED with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetLastModifiedAtWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyLastModified, false, ops...)
+}
+
+// GetDtStampTime parses and returns DTSTAMP as a time.Time.
 func (cb *ComponentBase) GetDtStampTime() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyDtstamp, false)
+	return cb.GetDtStampTimeWithOptions()
+}
+
+// GetDtStampTimeWithOptions parses DTSTAMP with optional per-call temporal arguments.
+func (cb *ComponentBase) GetDtStampTimeWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyDtstamp, false, ops...)
 }
 
 // GetRRules returns all RRULE properties parsed into RecurrenceRule structs.
@@ -443,58 +832,152 @@ func (cb *ComponentBase) getRecurrenceRules(prop ComponentProperty) ([]*Recurren
 }
 
 // GetRDates returns all RDATE times, handling both comma-separated values
-// within a single property and multiple RDATE properties.
+// within a single property and multiple RDATE properties. In the case of a
+// PERIOD it returns only the start time without requiring end/duration validation.
 func (cb *ComponentBase) GetRDates() ([]time.Time, error) {
-	return cb.getMultiTimeProp(ComponentPropertyRdate)
+	return cb.GetRDatesWithOptions()
+}
+
+// GetRDatesWithOptions parses all RDATE start times with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetRDatesWithOptions(ops ...any) ([]time.Time, error) {
+	combined := append([]any{ParseStartOnly(true)}, ops...)
+	values, err := cb.getMultiTimeProp(ComponentPropertyRdate, combined...)
+	if err != nil {
+		return nil, err
+	}
+	return extractStartTimes(values)
 }
 
 // GetExDates returns all EXDATE times, handling both comma-separated values
-// within a single property and multiple EXDATE properties.
+// within a single property and multiple EXDATE properties. In the case of a
+// PERIOD it returns only the start time without requiring end/duration validation.
 func (cb *ComponentBase) GetExDates() ([]time.Time, error) {
-	return cb.getMultiTimeProp(ComponentPropertyExdate)
+	return cb.GetExDatesWithOptions()
+}
+
+// GetExDatesWithOptions parses all EXDATE start times with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetExDatesWithOptions(ops ...any) ([]time.Time, error) {
+	combined := append([]any{ParseStartOnly(true)}, ops...)
+	values, err := cb.getMultiTimeProp(ComponentPropertyExdate, combined...)
+	if err != nil {
+		return nil, err
+	}
+	return extractStartTimes(values)
+}
+
+// GetRDateValues returns the parsed RDATE values, including PERIOD end/duration
+// information when present.
+func (cb *ComponentBase) GetRDateValues(ops ...any) ([]RecurrenceDateValue, error) {
+	return cb.getMultiTimeProp(ComponentPropertyRdate, ops...)
+}
+
+// GetExDateValues returns the parsed EXDATE values, including PERIOD end/duration
+// information when present.
+func (cb *ComponentBase) GetExDateValues(ops ...any) ([]RecurrenceDateValue, error) {
+	return cb.getMultiTimeProp(ComponentPropertyExdate, ops...)
 }
 
 // GetRecurrenceID returns the RECURRENCE-ID property as a time.Time.
 func (cb *ComponentBase) GetRecurrenceID() (time.Time, error) {
-	return cb.getTimeProp(ComponentPropertyRecurrenceId, false)
+	return cb.GetRecurrenceIDWithOptions()
 }
 
-func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty) ([]time.Time, error) {
+// GetRecurrenceIDWithOptions parses RECURRENCE-ID with optional per-call
+// temporal arguments.
+func (cb *ComponentBase) GetRecurrenceIDWithOptions(ops ...any) (time.Time, error) {
+	return cb.getTimeProp(ComponentPropertyRecurrenceId, false, ops...)
+}
+
+func (cb *ComponentBase) getMultiTimeProp(prop ComponentProperty, ops ...any) ([]RecurrenceDateValue, error) {
+	merged := cb.temporalOptions(ops...)
+	cfg, err := parseRecurrenceDateOptions(merged...)
+	if err != nil {
+		return nil, err
+	}
 	props := cb.GetProperties(prop)
 	if len(props) == 0 {
 		return nil, nil
 	}
-	var times []time.Time
-	for _, p := range props {
-		values := strings.Split(p.Value, ",")
-		// Check if VALUE=DATE is explicitly set in parameters
-		isDateOnly := false
-		if vals, ok := p.ICalParameters["VALUE"]; ok {
-			for _, val := range vals {
-				if val == "DATE" {
-					isDateOnly = true
-					break
-				}
-			}
-		}
-		for _, v := range values {
-			v = strings.TrimSpace(v)
-			if v == "" {
-				continue
-			}
-			var ops []any
-			if cb.timezoneMapper != nil {
-				ops = append(ops, cb.timezoneMapper)
-			}
-			t, err := parseTimeValue(v, p.ICalParameters, isDateOnly, ops...)
+
+	var (
+		hasDTStart    bool
+		dtStartIsDate bool
+	)
+	if cfg.strict {
+		if startProp := cb.GetProperty(ComponentPropertyDtStart); startProp != nil {
+			startVT, err := startProp.ResolveValueType(AmbiguityReject)
 			if err != nil {
-				return nil, fmt.Errorf("parsing %s value %q: %w", prop, v, err)
+				return nil, fmt.Errorf("validating %s against DTSTART: %w", prop, err)
 			}
-			times = append(times, t)
+			hasDTStart = true
+			dtStartIsDate = canonicalValueDataType(string(startVT)) == ValueDataTypeDate
 		}
 	}
-	return times, nil
+
+	var values []RecurrenceDateValue
+	for _, p := range props {
+		var (
+			declaredVT ValueDataType
+			explicitVT bool
+		)
+		if cfg.strict {
+			vt, err := p.ResolveValueType(AmbiguityReject)
+			if err != nil {
+				return nil, fmt.Errorf("parsing %s VALUE parameter: %w", prop, err)
+			}
+			_, explicitVT, _ = lookupParameterValues(p.ICalParameters, ParameterValue, AmbiguityReject, nil)
+			declaredVT = ValueDataType(canonicalValueDataType(string(vt)))
+			if !explicitVT {
+				declaredVT = ValueDataTypeDateTime
+			}
+			switch prop {
+			case ComponentPropertyExdate:
+				if declaredVT != ValueDataTypeDate && declaredVT != ValueDataTypeDateTime {
+					return nil, fmt.Errorf("%w: EXDATE does not permit VALUE=%s", ErrInvalidValueType, declaredVT)
+				}
+			case ComponentPropertyRdate:
+				if declaredVT != ValueDataTypeDate && declaredVT != ValueDataTypeDateTime && declaredVT != ValueDataTypePeriod {
+					return nil, fmt.Errorf("%w: RDATE does not permit VALUE=%s", ErrInvalidValueType, declaredVT)
+				}
+			}
+			if hasDTStart {
+				if dtStartIsDate && declaredVT != ValueDataTypeDate {
+					return nil, fmt.Errorf("%w: %s VALUE=%s is incompatible with DATE DTSTART", ErrInvalidValueType, prop, declaredVT)
+				}
+				if !dtStartIsDate && declaredVT == ValueDataTypeDate {
+					return nil, fmt.Errorf("%w: %s VALUE=DATE is incompatible with DATE-TIME DTSTART", ErrInvalidValueType, prop)
+				}
+			}
+		} else {
+			declaredVT = p.GetValueType()
+		}
+
+		parts := strings.Split(p.Value, ",")
+		propOps := merged
+		if declaredVT == ValueDataTypeDate {
+			propOps = append([]any{ParseAllDay(true)}, merged...)
+		}
+		for _, raw := range parts {
+			value := strings.TrimSpace(raw)
+			if value == "" {
+				if cfg.strict {
+					return nil, fmt.Errorf("parsing %s: empty recurrence date entry in %q", prop, p.Value)
+				}
+				continue
+			}
+			parsed, err := parseRecurrenceDateValueForProperty(prop, declaredVT, explicitVT, cfg.strict, value, p.ICalParameters, propOps...)
+			if err != nil {
+				return nil, fmt.Errorf("parsing %s value %q: %w", prop, value, err)
+			}
+			values = append(values, parsed)
+		}
+	}
+	return values, nil
 }
+
+// ParseDurationAsTimeDuration moved to duration.go; RecurrenceDateValue moved to period.go.
 
 func (cb *ComponentBase) SetSummary(s string, params ...PropertyParameter) {
 	cb.SetProperty(ComponentPropertySummary, s, params...)
@@ -661,17 +1144,17 @@ func (p *Attendee) getPropertyFirst(parameter Parameter) string {
 }
 
 func (p *Attendee) getProperty(parameter Parameter) []string {
-	if vs, ok := p.ICalParameters[string(parameter)]; ok {
-		return vs
+	vs, ok, err := lookupParameterValues(p.ICalParameters, parameter, AmbiguityPreferCanonical, nil)
+	if err != nil || !ok {
+		return nil
 	}
-	return nil
+	return vs
 }
 
 func (cb *ComponentBase) Attendees() []*Attendee {
 	var r []*Attendee
 	for i := range cb.Properties {
-		switch cb.Properties[i].IANAToken {
-		case string(ComponentPropertyAttendee):
+		if ComponentPropertyAttendee.Matches(cb.Properties[i].IANAToken) {
 			a := &Attendee{
 				cb.Properties[i],
 			}
@@ -691,15 +1174,23 @@ func (cb *ComponentBase) Id() string {
 
 func (cb *ComponentBase) addAlarm() *VAlarm {
 	a := &VAlarm{
-		ComponentBase: ComponentBase{timezoneMapper: cb.timezoneMapper},
+		ComponentBase: ComponentBase{
+			timezoneMapper:   cb.timezoneMapper,
+			fallbackLocation: cb.fallbackLocation,
+		},
 	}
 	cb.Components = append(cb.Components, a)
 	return a
 }
 
 func (cb *ComponentBase) addVAlarm(a *VAlarm) {
-	if a != nil && cb.timezoneMapper != nil {
-		a.setTimezoneMapper(cb.timezoneMapper)
+	if a != nil {
+		if cb.timezoneMapper != nil && a.getTimezoneMapper() == nil {
+			a.setTimezoneMapper(cb.timezoneMapper)
+		}
+		if cb.fallbackLocation != nil && a.getFallbackLocation() == nil {
+			a.setFallbackLocation(cb.fallbackLocation)
+		}
 	}
 	cb.Components = append(cb.Components, a)
 }
@@ -714,6 +1205,8 @@ func (cb *ComponentBase) alarms() []*VAlarm {
 	}
 	return r
 }
+
+// SetDurationStr, SetDurationStrWithOptions, SetDurationValue, and GetDuration are implemented in duration.go.
 
 type VEvent struct {
 	ComponentBase
@@ -745,6 +1238,8 @@ func (event *VEvent) SetEndAt(t time.Time, props ...PropertyParameter) {
 	event.SetProperty(ComponentPropertyDtEnd, t.UTC().Format(icalTimestampFormatUtc), props...)
 }
 
+// SetLastModifiedAt writes the timestamp in UTC (RFC 5545 section 3.8.7.3).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (event *VEvent) SetLastModifiedAt(t time.Time, props ...PropertyParameter) {
 	event.SetProperty(ComponentPropertyLastModified, t.UTC().Format(icalTimestampFormatUtc), props...)
 }
@@ -776,8 +1271,21 @@ func (event *VEvent) Alarms() []*VAlarm {
 	return event.alarms()
 }
 
+// GetAllDayEndAt gets the end date (in time.Time) of an all-day event.
 func (event *VEvent) GetAllDayEndAt() (time.Time, error) {
-	return event.getTimeProp(ComponentPropertyDtEnd, true)
+	return event.GetAllDayEndAtWithOptions()
+}
+
+// GetAllDayEndAtWithOptions parses an all-day DTEND with optional per-call
+// temporal arguments.
+func (event *VEvent) GetAllDayEndAtWithOptions(ops ...any) (time.Time, error) {
+	return event.getTimeProp(ComponentPropertyDtEnd, true, ops...)
+}
+
+// GetAllDayDueAt is retained for backward compatibility with earlier releases.
+// New code should use VTodo.GetAllDayDueAt.
+func (event *VEvent) GetAllDayDueAt() (time.Time, error) {
+	return event.getTimeProp(ComponentPropertyDue, true)
 }
 
 type TimeTransparency string
@@ -844,6 +1352,8 @@ func (cal *Calendar) Todos() []*VTodo {
 	return r
 }
 
+// SetCompletedAt writes the timestamp in UTC (RFC 5545 section 3.8.2.1).
+// Property parameters are passed through for compatibility; callers must not supply TZID.
 func (todo *VTodo) SetCompletedAt(t time.Time, params ...PropertyParameter) {
 	todo.SetProperty(ComponentPropertyCompleted, t.UTC().Format(icalTimestampFormatUtc), params...)
 }
@@ -908,13 +1418,36 @@ func (todo *VTodo) Alarms() []*VAlarm {
 	return todo.alarms()
 }
 
-// TODO verify that due is only relevant to VTodo if not move to ComponentBase.
-func (todo *VTodo) GetDueAt() (time.Time, error) {
-	return todo.getTimeProp(ComponentPropertyDue, false)
+// SetDueAtInLocation formats t in loc and writes DUE with a TZID parameter
+// when loc is non-nil and not UTC (or UTC otherwise).
+func (todo *VTodo) SetDueAtInLocation(t time.Time, loc *time.Location, params ...PropertyParameter) {
+	todo.setTimestampInLocation(ComponentPropertyDue, t, loc, params...)
 }
 
-func (todo *VEvent) GetAllDayDueAt() (time.Time, error) {
-	return todo.getTimeProp(ComponentPropertyDue, true)
+// SetDueAtFloating formats t as a floating DATE-TIME DUE value without Z or TZID.
+func (todo *VTodo) SetDueAtFloating(t time.Time, params ...PropertyParameter) {
+	todo.SetProperty(ComponentPropertyDue, t.Format(icalTimestampFormatLocal), params...)
+}
+
+// GetDueAt parses and returns the DUE date/time as a time.Time.
+func (todo *VTodo) GetDueAt() (time.Time, error) {
+	return todo.GetDueAtWithOptions()
+}
+
+// GetDueAtWithOptions parses DUE with optional per-call temporal arguments.
+func (todo *VTodo) GetDueAtWithOptions(ops ...any) (time.Time, error) {
+	return todo.getTimeProp(ComponentPropertyDue, false, ops...)
+}
+
+// GetAllDayDueAt gets the all-day DUE date as a time.Time.
+func (todo *VTodo) GetAllDayDueAt() (time.Time, error) {
+	return todo.GetAllDayDueAtWithOptions()
+}
+
+// GetAllDayDueAtWithOptions parses an all-day DUE date with optional per-call
+// temporal arguments.
+func (todo *VTodo) GetAllDayDueAtWithOptions(ops ...any) (time.Time, error) {
+	return todo.getTimeProp(ComponentPropertyDue, true, ops...)
 }
 
 type VJournal struct {
@@ -1039,12 +1572,27 @@ func (timezone *VTimezone) SerializeTo(w io.Writer, serialConfig *SerializationC
 	return timezone.serializeThis(w, ComponentVTimezone, serialConfig)
 }
 
+// AddStandard creates, attaches, and returns a STANDARD observance subcomponent
+// for this VTIMEZONE (RFC 5545 section 3.6.5).
 func (timezone *VTimezone) AddStandard() *Standard {
 	e := NewStandard()
 	timezone.addComponent(e)
 	return e
 }
 
+// AddDaylight creates, attaches, and returns a DAYLIGHT observance subcomponent
+// for this VTIMEZONE (RFC 5545 section 3.6.5).
+func (timezone *VTimezone) AddDaylight() *Daylight {
+	e := NewDaylight()
+	timezone.addComponent(e)
+	return e
+}
+
+// NewTimezone creates a VTIMEZONE component with the supplied TZID.
+// Note: RFC 5545 section 3.6.5 requires every VTIMEZONE to contain at least one
+// STANDARD or DAYLIGHT subcomponent (each with DTSTART, TZOFFSETFROM, and
+// TZOFFSETTO) to be valid in calendar clients; call AddStandard or AddDaylight
+// to populate observance rules.
 func NewTimezone(tzId string) *VTimezone {
 	e := &VTimezone{
 		ComponentBase{
@@ -1056,6 +1604,10 @@ func NewTimezone(tzId string) *VTimezone {
 	return e
 }
 
+// AddTimezone creates and attaches a VTIMEZONE component with the supplied TZID.
+// Callers must populate at least one STANDARD or DAYLIGHT subcomponent (e.g.
+// via AddStandard/AddDaylight) with DTSTART, TZOFFSETFROM, and TZOFFSETTO for
+// the resulting VTIMEZONE to satisfy RFC 5545 section 3.6.5.
 func (cal *Calendar) AddTimezone(id string) *VTimezone {
 	e := NewTimezone(id)
 	cal.addComponent(e)
@@ -1163,6 +1715,11 @@ type Daylight struct {
 	ComponentBase
 }
 
+// NewDaylight creates an empty DAYLIGHT observance subcomponent for VTIMEZONE.
+func NewDaylight() *Daylight {
+	return &Daylight{ComponentBase: ComponentBase{}}
+}
+
 func (daylight *Daylight) Serialize(serialConfig *SerializationConfiguration) string {
 	s, _ := daylight.serialize(serialConfig)
 	return s
@@ -1184,6 +1741,57 @@ func (daylight *Daylight) SerializeTo(w io.Writer, serialConfig *SerializationCo
 type GeneralComponent struct {
 	ComponentBase
 	Token string
+}
+
+// DefaultUnknownComponentHandler preserves unknown components as GeneralComponent
+// values so they round-trip through the parser.
+func DefaultUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	r, err := parseComponentWithHandler(cs, startLine, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &GeneralComponent{ComponentBase: r, Token: startLine.Value}, nil
+}
+
+// StrictUnknownComponentHandler rejects unknown component names unless they are
+// experimental X- components (ASCII case-insensitive).
+func StrictUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	if !hasASCIITokenPrefix(startLine.Value, "X-") {
+		return nil, NewMalformedError(cs.line, -1, fmt.Errorf("%w %q", ErrUnknownComponent, startLine.Value))
+	}
+	return DefaultUnknownComponentHandler(cs, startLine, opts...)
+}
+
+// ConsumeUnknownComponent reads and discards lines up to the balanced END line
+// matching startLine so the stream remains aligned.
+func ConsumeUnknownComponent(cs *CalendarStream, startLine *BaseProperty, opts ...any) error {
+	_, err := parseComponentWithHandler(cs, startLine, opts...)
+	return err
+}
+
+// SkipUnknownComponentHandler consumes an unknown component and omits it from
+// the parsed component slice while preserving stream alignment.
+func SkipUnknownComponentHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	if err := ConsumeUnknownComponent(cs, startLine, opts...); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// StrictUnknownComponentPropertyHandler rejects unrecognized component
+// properties unless they are experimental X- extensions (ASCII case-insensitive).
+func StrictUnknownComponentPropertyHandler(cb *ComponentBase, cl *BaseProperty) error {
+	if !hasASCIITokenPrefix(cl.IANAToken, "X-") {
+		return fmt.Errorf("%w %q", ErrUnknownComponentProperty, cl.IANAToken)
+	}
+	cb.Properties = append(cb.Properties, IANAProperty{*cl})
+	return nil
+}
+
+// SkipUnknownComponentPropertyHandler skips unrecognized component properties
+// using ErrPropertySkipped.
+func SkipUnknownComponentPropertyHandler(_ *ComponentBase, _ *BaseProperty) error {
+	return ErrPropertySkipped
 }
 
 func (general *GeneralComponent) Serialize(serialConfig *SerializationConfiguration) string {
@@ -1219,8 +1827,15 @@ func GeneralParseComponentWithOptions(cs *CalendarStream, startLine *BasePropert
 }
 
 func generalParseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (Component, error) {
+	cfg, err := parseComponentOptions(opts...)
+	if err != nil {
+		return nil, err
+	}
+	if startLine == nil {
+		return nil, ErrNilStartLine
+	}
 	var co Component
-	switch ComponentType(startLine.Value) {
+	switch ComponentType(upperASCIIToken(startLine.Value)) {
 	case ComponentVCalendar:
 		return nil, ErrVCalendarNotWhereExpected
 	case ComponentVEvent:
@@ -1272,11 +1887,20 @@ func generalParseComponentWithHandler(cs *CalendarStream, startLine *BasePropert
 		}
 		co = &Daylight{ComponentBase: r}
 	default:
-		r, rerr := parseComponentWithHandler(cs, startLine, opts...)
-		if rerr != nil {
-			return nil, rerr
+		prevLine := cs.line
+		co, err := cfg.unknownComponentHandler(cs, startLine, cfg.childOptions...)
+		if err != nil {
+			if errors.Is(err, ErrPropertySkipped) {
+				if cs.line == prevLine {
+					if cerr := ConsumeUnknownComponent(cs, startLine, cfg.childOptions...); cerr != nil {
+						return nil, cerr
+					}
+				}
+				return nil, nil
+			}
+			return nil, err
 		}
-		co = &GeneralComponent{ComponentBase: r, Token: startLine.Value}
+		return co, nil
 	}
 	return co, nil
 }
@@ -1441,24 +2065,81 @@ func ParseComponentWithOptions(cs *CalendarStream, startLine *BaseProperty, opts
 }
 
 type componentParseConfig struct {
-	propertyParser PropertyParser
-	timezoneMapper TimezoneMapper
+	propertyParser                  PropertyParser
+	unknownComponentPropertyHandler UnknownComponentPropertyHandler
+	unknownComponentHandler         UnknownComponentHandler
+	timezoneMapper                  TimezoneMapper
+	fallbackLocation                *time.Location
+	childOptions                    []any
 }
 
 func parseComponentOptions(opts ...any) (componentParseConfig, error) {
-	cfg := componentParseConfig{propertyParser: parseProperty}
+	cfg := componentParseConfig{
+		propertyParser:                  parseProperty,
+		unknownComponentPropertyHandler: DefaultUnknownComponentPropertyHandler,
+		unknownComponentHandler:         DefaultUnknownComponentHandler,
+		childOptions:                    make([]any, 0, len(opts)),
+	}
 	for i, opt := range opts {
 		switch opt := opt.(type) {
 		case nil:
 			continue
 		case PropertyParser:
-			cfg.propertyParser = opt
+			if opt != nil {
+				cfg.propertyParser = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case func(ContentLine) (*BaseProperty, error):
-			cfg.propertyParser = PropertyParser(opt)
+			if opt != nil {
+				cfg.propertyParser = PropertyParser(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case UnknownComponentPropertyHandler:
+			if opt != nil {
+				cfg.unknownComponentPropertyHandler = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case func(*ComponentBase, *BaseProperty) error:
+			if opt != nil {
+				cfg.unknownComponentPropertyHandler = UnknownComponentPropertyHandler(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case UnknownComponentHandler:
+			if opt != nil {
+				cfg.unknownComponentHandler = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case func(*CalendarStream, *BaseProperty, ...any) (Component, error):
+			if opt != nil {
+				cfg.unknownComponentHandler = UnknownComponentHandler(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case TimezoneMapper:
-			cfg.timezoneMapper = opt
+			if opt != nil {
+				cfg.timezoneMapper = opt
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
 		case func(string) *time.Location:
-			cfg.timezoneMapper = TimezoneMapper(opt)
+			if opt != nil {
+				cfg.timezoneMapper = TimezoneMapper(opt)
+			}
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case FallbackLocationOption:
+			if opt.location == nil {
+				return cfg, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			cfg.fallbackLocation = opt.location
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case *time.Location:
+			if opt == nil {
+				return cfg, fmt.Errorf("%w %d: nil *time.Location", ErrInvalidOpArg, i)
+			}
+			cfg.fallbackLocation = opt
+			cfg.childOptions = append(cfg.childOptions, opt)
+		case time.Location:
+			loc := opt
+			cfg.fallbackLocation = &loc
+			cfg.childOptions = append(cfg.childOptions, opt)
 		default:
 			return cfg, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
@@ -1476,9 +2157,15 @@ const maxComponentNestingDepth = 1000
 
 func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts ...any) (ComponentBase, error) {
 	cfg, err := parseComponentOptions(opts...)
-	cb := ComponentBase{timezoneMapper: cfg.timezoneMapper}
+	cb := ComponentBase{
+		timezoneMapper:   cfg.timezoneMapper,
+		fallbackLocation: cfg.fallbackLocation,
+	}
 	if err != nil {
 		return cb, err
+	}
+	if startLine == nil {
+		return cb, ErrNilStartLine
 	}
 	cs.depth++
 	defer func() { cs.depth-- }()
@@ -1511,16 +2198,14 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			continue
 		}
 		lastLine = lineNo
-		switch line.IANAToken {
+		switch upperASCIIToken(line.IANAToken) {
 		case "END":
-			switch line.Value {
-			case startLine.Value:
+			if equalASCIIToken(line.Value, startLine.Value) {
 				return cb, nil
-			default:
-				return cb, NewMalformedError(lineNo, -1, ErrUnbalancedEnd)
 			}
+			return cb, NewMalformedError(lineNo, -1, ErrUnbalancedEnd)
 		case "BEGIN":
-			co, err := generalParseComponentWithHandler(cs, line, opts...)
+			co, err := generalParseComponentWithHandler(cs, line, cfg.childOptions...)
 			if err != nil {
 				return cb, err
 			}
@@ -1542,11 +2227,19 @@ func parseComponentWithHandler(cs *CalendarStream, startLine *BaseProperty, opts
 			string(ComponentPropertyDue), string(ComponentPropertyPercentComplete), string(ComponentPropertyTzid),
 			string(ComponentPropertyComment), string(ComponentPropertyRelatedTo), string(ComponentPropertyMethod),
 			string(ComponentPropertyRecurrenceId), string(ComponentPropertyDuration), string(ComponentPropertyContact),
-			string(ComponentPropertyRequestStatus):
-			cb.Properties = append(cb.Properties, IANAProperty{*line})
+			string(ComponentPropertyRequestStatus), string(ComponentPropertyRepeat), string(ComponentPropertyTzname),
+			string(ComponentPropertyTzoffsetfrom), string(ComponentPropertyTzoffsetto), string(ComponentPropertyTzurl),
+			string(ComponentPropertyImage):
+			if err := DefaultUnknownComponentPropertyHandler(&cb, line); err != nil {
+				return cb, err
+			}
 		default:
-			// Preserve unknown properties by default for compatibility.
-			cb.Properties = append(cb.Properties, IANAProperty{*line})
+			if err := cfg.unknownComponentPropertyHandler(&cb, line); err != nil {
+				if errors.Is(err, ErrPropertySkipped) {
+					continue
+				}
+				return cb, NewMalformedError(lineNo, -1, fmt.Errorf("%w: %w", ErrParsingComponentProperty, err))
+			}
 		}
 	}
 	return cb, NewMalformedError(lastLine, -1, ErrOutOfLines)
