@@ -309,6 +309,42 @@ END:VCALENDAR
 	}
 }
 
+// budgetWriter fails once more than budget bytes have been written, so that a
+// serializer that stops making progress fails the test instead of hanging it.
+type budgetWriter struct {
+	b      strings.Builder
+	budget int
+}
+
+func (w *budgetWriter) Write(p []byte) (int, error) {
+	if w.b.Len()+len(p) > w.budget {
+		return 0, errors.New("write budget exceeded")
+	}
+	return w.b.Write(p)
+}
+
+func (w *budgetWriter) String() string {
+	return w.b.String()
+}
+
+func TestLineFoldingShorterThanARune(t *testing.T) {
+	description := "a 🙂 and a 界"
+	for _, lineLength := range []WithLineLength{0, 1, 2, 3} {
+		t.Run(fmt.Sprintf("line length %d", lineLength), func(t *testing.T) {
+			c := NewCalendar()
+			c.SetDescription(description)
+			w := &budgetWriter{budget: 4096}
+			require.NoError(t, c.SerializeTo(w, lineLength, WithNewLineWindows))
+			assert.True(t, utf8.ValidString(w.String()), "Serialized .ics calendar isn't valid UTF-8 string")
+
+			parsed, err := ParseCalendar(strings.NewReader(w.String()))
+			require.NoError(t, err)
+			require.NotNil(t, parsed.GetProperty(PropertyDescription))
+			assert.Equal(t, description, parsed.GetProperty(PropertyDescription).Value)
+		})
+	}
+}
+
 func TestParseCalendar(t *testing.T) {
 	testCases := []struct {
 		name         string
