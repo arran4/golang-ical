@@ -136,6 +136,12 @@ func trimUT8StringUpTo(maxLength int, s string) string {
 	if lastWordBoundary > 0 {
 		return s[:lastWordBoundary]
 	}
+	if length == 0 && s != "" {
+		// Never split a rune, even when it is longer than maxLength: always
+		// return at least one rune so that callers make progress.
+		_, size := utf8.DecodeRuneInString(s)
+		return s[:size]
+	}
 
 	return s[:length]
 }
@@ -246,6 +252,10 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 
 		for len(r) > serialConfig.MaxLength-1 {
 			l := trimUT8StringUpTo(serialConfig.MaxLength-1, r)
+			if len(l) == len(r) {
+				// The rest cannot be folded any further.
+				break
+			}
 			_, err = io.WriteString(w, " "+l+serialConfig.NewLine)
 			if err != nil {
 				return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
