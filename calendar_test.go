@@ -1097,6 +1097,32 @@ func BenchmarkSerialize(b *testing.B) {
 	}
 }
 
+func BenchmarkParseCalendarFastPath(b *testing.B) {
+	data, err := TestData.ReadFile("testdata/serialization/input2.ics")
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseCalendar(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseCalendarSlowPath(b *testing.B) {
+	data, err := TestData.ReadFile("testdata/input2_slowpath.ics")
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseCalendar(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestCategoriesAndResourcesKeepTheirValues(t *testing.T) {
 	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20240101T000000Z\r\n" +
 		"CATEGORIES:Work,Personal\r\n" +
