@@ -8,6 +8,73 @@ import (
 	ics "github.com/arran4/golang-ical"
 )
 
+func ExampleParseCalendar_readEventDetails() {
+	raw := "BEGIN:VCALENDAR\r\n" +
+		"VERSION:2.0\r\n" +
+		"PRODID:-//Example//EN\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:meeting@example.com\r\n" +
+		"DTSTAMP:20260101T000000Z\r\n" +
+		"SUMMARY:Planning meeting\r\n" +
+		"DESCRIPTION:Discuss agenda\\, budget and schedule\r\n" +
+		"DTSTART:20260601T090000Z\r\n" +
+		"DTEND:20260601T100000Z\r\n" +
+		"ORGANIZER:mailto:organizer@example.com\r\n" +
+		"ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@example.com\r\n" +
+		"ATTENDEE;PARTSTAT=TENTATIVE:mailto:bob@example.com\r\n" +
+		"END:VEVENT\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:reminder@example.com\r\n" +
+		"DTSTAMP:20260101T000000Z\r\n" +
+		"DTSTART:20260602T120000Z\r\n" +
+		"END:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+
+	cal, err := ics.ParseCalendar(strings.NewReader(raw))
+	if err != nil {
+		panic(err)
+	}
+	for _, event := range cal.Events() {
+		if summary := event.GetProperty(ics.ComponentPropertySummary); summary != nil {
+			fmt.Println("Summary:", summary.Value)
+		}
+		if description := event.GetProperty(ics.ComponentPropertyDescription); description != nil {
+			fmt.Println("Description:", description.Value)
+		}
+
+		start, err := event.GetStartAt()
+		if err != nil {
+			fmt.Println("Start:", err)
+		} else {
+			fmt.Println("Start:", start.Format(time.RFC3339))
+		}
+		if event.GetProperty(ics.ComponentPropertyDtEnd) != nil {
+			end, err := event.GetEndAt()
+			if err != nil {
+				fmt.Println("End:", err)
+			} else {
+				fmt.Println("End:", end.Format(time.RFC3339))
+			}
+		}
+
+		if organizer := event.GetProperty(ics.ComponentPropertyOrganizer); organizer != nil {
+			fmt.Println("Organizer:", organizer.Value)
+		}
+		for _, attendee := range event.Attendees() {
+			fmt.Println("Attendee:", attendee.Email(), attendee.ParticipationStatus())
+		}
+	}
+	// Output:
+	// Summary: Planning meeting
+	// Description: Discuss agenda, budget and schedule
+	// Start: 2026-06-01T09:00:00Z
+	// End: 2026-06-01T10:00:00Z
+	// Organizer: mailto:organizer@example.com
+	// Attendee: alice@example.com ACCEPTED
+	// Attendee: bob@example.com TENTATIVE
+	// Start: 2026-06-02T12:00:00Z
+}
+
 func ExampleParseCalendarWithOptions_timezoneFallback() {
 	raw := "BEGIN:VCALENDAR\r\n" +
 		"VERSION:2.0\r\n" +
