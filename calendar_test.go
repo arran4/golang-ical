@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -503,44 +504,99 @@ func TestIssue52(t *testing.T) {
 	}
 }
 
+// Unfold only the physical line breaks specified by RFC 5545, section 3.1.
+// Preserve the remaining whitespace, including a space at the start of a value.
+func unfoldIssue97(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.NewReplacer("\n ", "", "\n\t", "").Replace(s)
+}
+
+const issue97AltRep = "data:text/html,I%20want%20a%20custom%20linkout%20for%20Thunderbird.%3Cbr%3EThis%20is%20the%20Github%20%3Ca%20href%3D%22https%3A%2F%2Fgithub.com%2Farran4%2Fgolang-ical%2Fissues%2F97%22%3EIssue%3C%2Fa%3E."
+const issue97Description = "I want a custom linkout for Thunderbird.\nThis is the Github Issue."
+
+func assertIssue97Description(t *testing.T, cal *Calendar) {
+	t.Helper()
+	require.Len(t, cal.Events(), 1)
+	description := cal.Events()[0].GetProperty(ComponentPropertyDescription)
+	require.NotNil(t, description)
+	assert.Equal(t, issue97Description, description.Value)
+	assert.Equal(t, []string{issue97AltRep}, description.ICalParameters[string(ParameterAltrep)])
+}
+
 func TestIssue97(t *testing.T) {
 	err := fs.WalkDir(TestData, "testdata/issue97", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(d.Name(), ".ics") && !strings.HasSuffix(d.Name(), ".ics_disabled") {
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".ics") {
 			return nil
 		}
 		t.Run(path, func(t *testing.T) {
-			if strings.HasSuffix(d.Name(), ".ics_disabled") {
-				t.Skipf("Test disabled")
-			}
 			b, err := TestData.ReadFile(path)
-			if err != nil {
-				t.Fatalf("Error reading file: %s", err)
-			}
-			ics, err := ParseCalendar(bytes.NewReader(b))
-			if err != nil {
-				t.Fatalf("Error parsing file: %s", err)
-			}
+			require.NoError(t, err)
+			cal, err := ParseCalendar(bytes.NewReader(b))
+			require.NoError(t, err)
 
-			got := ics.Serialize(WithLineLength(74))
+			got := cal.Serialize(WithLineLength(74), WithNewLineWindows)
+			if d.Name() == "thunderbird.ics" {
+				assertIssue97Description(t, cal)
+				// Thunderbird chooses different legal fold positions. Compare
+				// the logical content lines, not the physical representation.
+				assert.Equal(t, unfoldIssue97(string(b)), unfoldIssue97(got))
+				reparsed, err := ParseCalendar(strings.NewReader(got))
+				require.NoError(t, err)
+				assertIssue97Description(t, reparsed)
+				return
+			}
 			if diff := cmp.Diff(string(b), got, cmp.Transformer("ToUnixText", func(a string) string {
 				return strings.ReplaceAll(a, "\r\n", "\n")
 			})); diff != "" {
 				t.Errorf("ParseCalendar() mismatch (-want +got):\n%s", diff)
-				t.Errorf("Complete got:\b%s", got)
+				t.Errorf("Complete got:\n%s", got)
 			}
 		})
 		return nil
 	})
+	require.NoError(t, err)
+}
 
-	if err != nil {
-		t.Fatalf("cannot read test directory: %v", err)
+// TestIssue97GenerateThunderbird preserves the programmatic reproducer from #106.
+func TestIssue97GenerateThunderbird(t *testing.T) {
+	i := NewCalendarFor("Mozilla.org/NONSGML Mozilla Calendar V1.1")
+	tz := i.AddTimezone("Europe/Berlin")
+	tz.AddProperty(ComponentPropertyExtended("TZINFO"), "Europe/Berlin[2024a]")
+	tzstd := tz.AddStandard()
+	tzstd.AddProperty(ComponentProperty(PropertyTzoffsetto), "+010000")
+	tzstd.AddProperty(ComponentProperty(PropertyTzoffsetfrom), "+005328")
+	tzstd.AddProperty(ComponentProperty(PropertyTzname), "Europe/Berlin(STD)")
+	tzstd.AddProperty(ComponentProperty(PropertyDtstart), "18930401T000000")
+	tzstd.AddProperty(ComponentProperty(PropertyRdate), "18930401T000000")
+	vEvent := i.AddEvent("d23cef0d-9e58-43c4-9391-5ad8483ca346")
+	vEvent.AddProperty(ComponentPropertyCreated, "20240929T120640Z")
+	vEvent.AddProperty(ComponentPropertyLastModified, "20240929T120731Z")
+	vEvent.AddProperty(ComponentPropertyDtstamp, "20240929T120731Z")
+	vEvent.AddProperty(ComponentPropertySummary, "Test Event")
+	vEvent.AddProperty(ComponentPropertyDtStart, "20240929T144500", WithTZID("Europe/Berlin"))
+	vEvent.AddProperty(ComponentPropertyDtEnd, "20240929T154500", WithTZID("Europe/Berlin"))
+	vEvent.AddProperty(ComponentPropertyTransp, "OPAQUE")
+	vEvent.AddProperty(ComponentPropertyLocation, "Github")
+	uri := &url.URL{
+		Scheme: "data",
+		Opaque: strings.TrimPrefix(issue97AltRep, "data:"),
 	}
+	vEvent.AddProperty(ComponentPropertyDescription, issue97Description, WithAlternativeRepresentation(uri))
+	var buf strings.Builder
+	require.NoError(t, i.SerializeTo(&buf, WithLineLength(74), WithNewLineWindows))
+	raw := buf.String()
+	assert.Contains(t, raw, "\r\n ")
+	unfolded := unfoldIssue97(raw)
+	assert.Contains(t, unfolded, "X-TZINFO:Europe/Berlin[2024a]\n")
+	assert.Contains(t, unfolded, "DTSTART;TZID=Europe/Berlin:20240929T144500\n")
+	assert.Contains(t, unfolded, "DTEND;TZID=Europe/Berlin:20240929T154500\n")
+	assert.Contains(t, unfolded, "DESCRIPTION;ALTREP=\""+issue97AltRep+"\":I want a custom linkout for Thunderbird.\\nThis is the Github Issue.\n")
+	cal, err := ParseCalendar(strings.NewReader(raw))
+	require.NoError(t, err)
+	assertIssue97Description(t, cal)
 }
 
 type MockHttpClient struct {
