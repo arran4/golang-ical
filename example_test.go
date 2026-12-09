@@ -2,6 +2,7 @@ package ics_test
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -354,4 +355,30 @@ func ExampleValidateRecurrenceRuleContext() {
 	// Output:
 	// true
 	// false
+}
+
+func ExampleWithAlternativeRepresentation() {
+	cal := ics.NewCalendar()
+	event := cal.AddEvent("html-description@example.com")
+	event.AddProperty(ics.ComponentPropertyDtstamp, "20240929T120731Z")
+	uri := &url.URL{
+		Scheme: "data",
+		Opaque: "text/html,%3Cb%3EHello%3C%2Fb%3E",
+	}
+	event.SetDescription("Hello", ics.WithAlternativeRepresentation(uri))
+
+	var buf strings.Builder
+	if err := cal.SerializeTo(&buf, ics.WithNewLineWindows); err != nil {
+		panic(err)
+	}
+	parsed, err := ics.ParseCalendar(strings.NewReader(buf.String()))
+	if err != nil {
+		panic(err)
+	}
+	description := parsed.Events()[0].GetProperty(ics.ComponentPropertyDescription)
+	fmt.Println(description.Value)
+	fmt.Println(description.ICalParameters[string(ics.ParameterAltrep)][0])
+	// Output:
+	// Hello
+	// data:text/html,%3Cb%3EHello%3C%2Fb%3E
 }
