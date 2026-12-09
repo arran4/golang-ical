@@ -24,11 +24,12 @@ Please delete options that are not relevant.
 
 ## Must haves:
 
-- [ ] I have commented in hard-to-understand areas and anywhere the function not immediately apparent
-- [ ] I have made corresponding changes to the comments (if any)
-- [ ] My changes generate no new warnings
-- [ ] I have added tests that prove the fix is effective or that my feature works
-- [ ] I have added tests that protects the code from degradation in the future
+- [ ] Changes preserve backward compatibility with existing public APIs and defaults (or add opt-in options / `*WithOptions` helpers)
+- [ ] Standards improvements distinguish normative RFC behavior from legacy compatibility defaults
+- [ ] I have commented in hard-to-understand areas and anywhere the behavior is not immediately apparent
+- [ ] I have made corresponding changes to documentation / comments (if any)
+- [ ] `gofmt -l .`, `go test -race ./...`, and `go vet ./...` pass
+- [ ] I have added tests that prove the fix is effective or that my feature works and protect against regressions
 
 ## Nice to haves:
 

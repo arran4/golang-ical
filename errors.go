@@ -51,6 +51,10 @@ func NewMalformedError(line, character int, err error) error {
 }
 
 var (
+	ErrorUnsupportedOptionalArgument = errors.New("unsupported time property type")
+	// ErrStartAndEndDateNotDefined reports a missing start and end time.
+	ErrStartAndEndDateNotDefined = errors.New("start time and end time not defined")
+
 	// ErrUnexpectedParamValueLength reports a truncated parameter value.
 	ErrUnexpectedParamValueLength = errors.New("unexpected end of param value")
 
@@ -115,9 +119,26 @@ var (
 	ErrOutOfLines = errors.New("ran out of lines")
 	// ErrComponentNestingTooDeep reports that nested components exceeded the maximum allowed depth.
 	ErrComponentNestingTooDeep = errors.New("component nesting too deep")
-	// ErrorPropertyNotFound reports that a requested property was not found.
-	ErrorPropertyNotFound = errors.New("property not found")
+	// ErrorPropertyNotFound is retained for compatibility with older callers.
+	ErrorPropertyNotFound = ErrPropertyNotFound
 
+	ErrorInvalidICalDuration                                      = errors.New("invalid iCal duration")
+	ErrorInvalidICalDurationMissingDesignator                     = errors.New("missing designator")
+	ErrorInvalidICalDurationMissingTimeComponent                  = errors.New("missing time component")
+	ErrorInvalidICalDurationMissingValue                          = errors.New("missing value")
+	ErrorInvalidICalDurationDuplicateTimeDesignator               = errors.New("duplicate time designator")
+	ErrorInvalidICalDurationExpectedDigits                        = errors.New("expected digits")
+	ErrorInvalidICalDurationMissingUnit                           = errors.New("missing unit")
+	ErrorInvalidICalDurationWeeksOnlyDateComponent                = errors.New("weeks must be the only date component")
+	ErrorInvalidICalDurationWeeksOnlyComponent                    = errors.New("weeks must be the only component")
+	ErrorInvalidICalDurationDuplicateDayDesignator                = errors.New("duplicate day designator")
+	ErrorInvalidICalDurationHoursRequireTimeSection               = errors.New("hours require a time section")
+	ErrorInvalidICalDurationMinutesRequireTimeSection             = errors.New("minutes require a time section")
+	ErrorInvalidICalDurationSecondsRequireTimeSection             = errors.New("seconds require a time section")
+	ErrorInvalidICalDurationDuplicateOrOutOfOrderHoursComponent   = errors.New("duplicate or out-of-order hours component")
+	ErrorInvalidICalDurationDuplicateOrOutOfOrderMinutesComponent = errors.New("duplicate or out-of-order minutes component")
+	ErrorInvalidICalDurationDuplicateOrOutOfOrderSecondsComponent = errors.New("duplicate or out-of-order seconds component")
+	ErrorInvalidICalDurationUnknownUnit                           = errors.New("unknown unit")
 	// ErrInvalidOpArg marks an invalid variadic option argument.
 	ErrInvalidOpArg = errors.New("invalid option argument")
 	// ErrNilStartLine reports that a parser was called without a starting line.
@@ -125,4 +146,34 @@ var (
 
 	// ErrPropertySkipped marks a parser decision to skip a malformed line and continue.
 	ErrPropertySkipped = errors.New("property skipped")
+
+	// ErrAmbiguousParameter reports conflicting or duplicate case-folded parameter names.
+	ErrAmbiguousParameter = errors.New("ambiguous parameter")
+	// ErrInvalidValueType reports a malformed or empty VALUE parameter declaration.
+	ErrInvalidValueType = errors.New("invalid VALUE parameter")
+
+	// ErrUnknownCalendarProperty reports an unrecognized calendar-level property.
+	ErrUnknownCalendarProperty = errors.New("unknown calendar property")
+	// ErrUnknownComponentProperty reports an unrecognized component-level property.
+	ErrUnknownComponentProperty = errors.New("unknown component property")
+	// ErrUnknownComponent reports an unrecognized component type.
+	ErrUnknownComponent = errors.New("unknown component")
+
+	// ErrInvalidDuration aliases ErrorInvalidICalDuration for unified duration errors.
+	ErrInvalidDuration = ErrorInvalidICalDuration
+	// ErrDurationOverflow reports a duration whose elapsed time exceeds time.Duration range.
+	ErrDurationOverflow = errors.New("duration overflows time.Duration")
+	// ErrConflictingDurationAndEnd reports a component specifying both DTEND and DURATION.
+	ErrConflictingDurationAndEnd = errors.New("component specifies both DTEND and DURATION")
+	// ErrRecurrenceEvaluationUnsupported reports a recurring event without an evaluator or BaseOccurrenceOnly.
+	ErrRecurrenceEvaluationUnsupported = errors.New("recurrence evaluation is unsupported without a RecurrenceEvaluator")
+	// ErrInvalidEventInterval reports a malformed or non-positive VEVENT interval.
+	ErrInvalidEventInterval = errors.New("invalid event interval")
+	// ErrDisallowedControlChar reports a prohibited RFC 5545 control character.
+	ErrDisallowedControlChar = errors.New("disallowed control character")
+
+	// ErrInvalidRecurrenceRule reports a syntactically or contextually invalid recurrence rule.
+	ErrInvalidRecurrenceRule = errors.New("invalid recurrence rule")
+	// ErrUnsupportedRecurrenceRule reports recurrence semantics or extensions (such as RFC 7529 RSCALE/SKIP) that are not implemented.
+	ErrUnsupportedRecurrenceRule = errors.New("unsupported recurrence rule")
 )
