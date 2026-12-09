@@ -36,24 +36,68 @@ if err != nil {
 
 ## How to read event details
 
+The following program opens a calendar and prints the common properties of each event. Optional properties may be absent, and an invalid or missing timestamp can cause the time getters to return an error.
+
 ```go
-f, err := os.Open("calendar.ics")
-if err != nil {
-    log.Fatal(err)
-}
-defer f.Close()
-cal, err := ics.ParseCalendar(f)
-if err != nil {
-    log.Fatal(err)
-}
-for _, evt := range cal.Events() {
-    sum := evt.GetProperty(ics.ComponentPropertySummary)
-    start, err := evt.GetStartAt()
-    if sum != nil && err == nil {
-        fmt.Printf("%s starts %s\n", sum.Value, start.Format(time.RFC3339))
-    }
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	ics "github.com/arran4/golang-ical"
+)
+
+func main() {
+	f, err := os.Open("calendar.ics")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	cal, err := ics.ParseCalendar(f)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, event := range cal.Events() {
+		if summary := event.GetProperty(ics.ComponentPropertySummary); summary != nil {
+			fmt.Println("Summary:", summary.Value)
+		}
+		if description := event.GetProperty(ics.ComponentPropertyDescription); description != nil {
+			fmt.Println("Description:", description.Value)
+		}
+
+		start, err := event.GetStartAt()
+		if err != nil {
+			fmt.Println("Start:", err)
+		} else {
+			fmt.Println("Start:", start.Format(time.RFC3339))
+		}
+		if event.GetProperty(ics.ComponentPropertyDtEnd) != nil {
+			end, err := event.GetEndAt()
+			if err != nil {
+				fmt.Println("End:", err)
+			} else {
+				fmt.Println("End:", end.Format(time.RFC3339))
+			}
+		}
+
+		if organizer := event.GetProperty(ics.ComponentPropertyOrganizer); organizer != nil {
+			fmt.Println("Organizer:", organizer.Value)
+		}
+		for _, attendee := range event.Attendees() {
+			fmt.Println("Attendee:", attendee.Email(), attendee.ParticipationStatus())
+		}
+	}
 }
 ```
+
+`GetProperty` returns the first matching property (or `nil`); use `GetProperties` for repeated properties. Parsed scalar TEXT values such as summary and description are already unescaped. The organizer value is a calendar address (often a `mailto:` URI); `Attendees()` returns all attendees, and `Email()` removes the `mailto:` prefix when present. An attendee without an explicit participation status may return an empty status.
+
+`GetEndAt` reads an explicit `DTEND` property. Events can instead specify `DURATION` or have an implicit end; see [Checking event intervals](#checking-event-intervals) for interpreting those cases. For date-only and floating timestamps, see [Interpreting calendar dates and times](#interpreting-calendar-dates-and-times).
+
+For a self-contained executable example with sample iCalendar input, see [the Go example](example_test.go).
 
 ## How to create a simple event
 
