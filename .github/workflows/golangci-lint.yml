@@ -22,16 +22,9 @@ jobs:
         with:
           go-version-file: 'go.mod'
       - name: errortype
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          release=https://github.com/fillmore-labs/errortype/releases/download/v0.0.12
-          curl -fsSL "$release/errortype_linux_amd64.tar.gz" -o "$tmp/errortype_linux_amd64.tar.gz"
-          curl -fsSL "$release/checksums.txt" -o "$tmp/checksums.txt"
-          (cd "$tmp" && grep -E '[[:space:]]\*?errortype_linux_amd64\.tar\.gz$' checksums.txt | sha256sum -c -)
-          tar -xzf "$tmp/errortype_linux_amd64.tar.gz" -C "$tmp"
-          "$tmp/errortype" ./...
+        uses: fillmore-labs/errortype-action@v1.0.0
+        with:
+          version: v0.0.13
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
