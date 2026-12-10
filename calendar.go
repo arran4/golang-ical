@@ -2564,6 +2564,7 @@ func StrictUnknownCalendarPropertyHandler(cal *Calendar, state string, cl *BaseP
 type CalendarStream struct {
 	r     io.Reader
 	b     *bufio.Reader
+	buf   []byte
 	line  int
 	depth int
 }
@@ -2584,60 +2585,49 @@ func NewCalendarStream(r io.Reader) *CalendarStream {
 // horizontal tab is removed.  The returned ContentLine does not include the
 // terminating newline sequence.
 func (cs *CalendarStream) ReadLine() (*ContentLine, int, error) {
-	r := []byte{}
-	c := true
-	var err error
+	cs.buf = cs.buf[:0]
 	lineNo := cs.line + 1
-	for c {
-		var b []byte
-		b, err = cs.b.ReadBytes('\n')
-		switch {
-		case len(b) == 0:
-			if err == nil {
+
+	for {
+		b, err := cs.b.ReadSlice('\n')
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, lineNo, fmt.Errorf("readline: %w", err)
+		}
+
+		// Partial line (buffer full or EOF without trailing '\n').
+		if len(b) == 0 || b[len(b)-1] != '\n' {
+			cs.buf = append(cs.buf, b...)
+			if errors.Is(err, bufio.ErrBufferFull) || (len(b) == 0 && err == nil) {
 				continue
-			} else {
-				c = false
 			}
-		case b[len(b)-1] == '\n':
-			o := 1
-			if len(b) > 1 && b[len(b)-2] == '\r' {
-				o = 2
-			}
-			p, err := cs.b.Peek(1)
-			r = append(r, b[:len(b)-o]...)
-			if errors.Is(err, io.EOF) {
-				c = false
-			}
-			switch {
-			case len(p) == 0:
-				c = false
-			case p[0] == ' ' || p[0] == '\t':
-				_, _ = cs.b.Discard(1) // nolint:errcheck
-			default:
-				c = false
-			}
-		default:
-			r = append(r, b...)
+			return cs.finishLine(cs.buf, lineNo, err)
 		}
-		switch {
-		case err == nil:
-			if len(r) == 0 {
-				c = true
-			}
-		case errors.Is(err, io.EOF):
-			c = false
-		default:
-			// This must be as a result of boxing?
-			if err != nil {
-				err = fmt.Errorf("readline: %w", err)
-			}
-			return nil, lineNo, err
+
+		cs.buf = append(cs.buf, b[:len(b)-1]...)
+		if len(cs.buf) > 0 && cs.buf[len(cs.buf)-1] == '\r' {
+			cs.buf = cs.buf[:len(cs.buf)-1]
 		}
+
+		p, peekErr := cs.b.Peek(1)
+		if len(p) > 0 && (p[0] == ' ' || p[0] == '\t') {
+			_, _ = cs.b.Discard(1) // nolint:errcheck
+			if !errors.Is(peekErr, io.EOF) {
+				continue
+			}
+		}
+
+		if len(cs.buf) == 0 && err == nil {
+			continue
+		}
+		return cs.finishLine(cs.buf, lineNo, err)
 	}
-	if len(r) == 0 && err != nil {
+}
+
+func (cs *CalendarStream) finishLine(raw []byte, lineNo int, err error) (*ContentLine, int, error) {
+	if len(raw) == 0 && err != nil {
 		return nil, lineNo, fmt.Errorf("readline: %w", err)
 	}
-	cl := ContentLine(r)
+	cl := ContentLine(raw)
 	cs.line = lineNo
 	if err != nil {
 		err = fmt.Errorf("readline: %w", err)

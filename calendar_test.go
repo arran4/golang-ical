@@ -1097,6 +1097,82 @@ func BenchmarkSerialize(b *testing.B) {
 	}
 }
 
+func BenchmarkParseCalendarFastPath(b *testing.B) {
+	data, err := TestData.ReadFile("testdata/serialization/input2.ics")
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseCalendar(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseCalendarSlowPath(b *testing.B) {
+	data, err := TestData.ReadFile("testdata/input2_slowpath.ics")
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := ParseCalendar(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestReadLineBufferBoundary(t *testing.T) {
+	want := "SUMMARY:" + strings.Repeat("a", 4095-len("SUMMARY:"))
+
+	for _, eol := range []string{"\n", "\r\n"} {
+		t.Run(fmt.Sprintf("%q", eol), func(t *testing.T) {
+			cs := NewCalendarStream(strings.NewReader(
+				want + eol + "UID:next\r\n",
+			))
+
+			got, _, err := cs.ReadLine()
+			if err != nil || got == nil {
+				t.Fatalf("ReadLine: %v", err)
+			}
+
+			if string(*got) != want {
+				t.Errorf(
+					"line corrupted: length=%d, prefix=%.8q; want length=%d, prefix=%.8q",
+					len(*got), *got, len(want), want,
+				)
+			}
+
+			next, _, err := cs.ReadLine()
+			if err != nil || next == nil || string(*next) != "UID:next" {
+				t.Fatalf("next line = %v, %v; want UID:next", next, err)
+			}
+		})
+	}
+
+	t.Run("folded_crlf_boundary", func(t *testing.T) {
+		cs := NewCalendarStream(strings.NewReader(
+			want + "\r\n continued\r\nUID:next\r\n",
+		))
+		got, _, err := cs.ReadLine()
+		if err != nil || got == nil {
+			t.Fatalf("ReadLine: %v", err)
+		}
+		if string(*got) != want+"continued" {
+			t.Errorf("folded line corrupted: length=%d; want %d", len(*got), len(want+"continued"))
+		}
+	})
+}
+
+func TestParsePropertyICalParametersInitialized(t *testing.T) {
+	prop, err := parseProperty(ContentLine("SUMMARY:Hello"))
+	require.NoError(t, err)
+	require.NotNil(t, prop.ICalParameters)
+	prop.ICalParameters["X-CUSTOM"] = []string{"val"}
+	assert.Equal(t, []string{"val"}, prop.ICalParameters["X-CUSTOM"])
+}
+
 func TestCategoriesAndResourcesKeepTheirValues(t *testing.T) {
 	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20240101T000000Z\r\n" +
 		"CATEGORIES:Work,Personal\r\n" +
