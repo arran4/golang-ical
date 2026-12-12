@@ -309,6 +309,18 @@ func Test_trimUT8StringUpTo(t *testing.T) {
 			maxLength: len("I want a custom linkout for Thunderbird.<br>") + 1,
 			want:      "I want a custom linkout for Thunderbird.<br>",
 		},
+		{
+			name:      "Rune longer than the maximum length",
+			s:         "🙂 smile",
+			maxLength: 2,
+			want:      "🙂",
+		},
+		{
+			name:      "Non-positive maximum length",
+			s:         "abc",
+			maxLength: 0,
+			want:      "a",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

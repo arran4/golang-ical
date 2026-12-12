@@ -290,6 +290,10 @@ func (bp *BaseProperty) SerializeTo(w io.Writer, serialConfig *SerializationConf
 		}
 		for len(r) > contMax {
 			l := trimUT8StringUpTo(contMax, r)
+			if len(l) == len(r) {
+				// The rest cannot be folded any further.
+				break
+			}
 			_, err = io.WriteString(w, " "+l+serialConfig.NewLine)
 			if err != nil {
 				return fmt.Errorf("property %s serialization: %w", bp.IANAToken, err)
