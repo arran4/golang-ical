@@ -22,7 +22,7 @@ jobs:
         with:
           go-version-file: 'go.mod'
       - name: errortype
-        uses: fillmore-labs/errortype-action@v1.0.0
+        uses: fillmore-labs/errortype-action@v1.1.0
         with:
           version: v0.0.13
       - name: golangci-lint
