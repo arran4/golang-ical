@@ -2,6 +2,7 @@ package ics
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -170,7 +171,7 @@ func WindowsTimezoneToIANA(tzid string) *time.Location {
 	if !ok {
 		return nil
 	}
-	loc, err := time.LoadLocation(iana)
+	loc, err := loadLocation(iana)
 	if err != nil {
 		return nil
 	}
@@ -212,5 +213,45 @@ func resolveTimezone(tzid string, ops ...any) (*time.Location, error) {
 	if resolved != nil {
 		return resolved, nil
 	}
-	return time.LoadLocation(tzid)
+	return loadLocation(tzid)
+}
+
+// loadedLocations holds the *time.Location values that loadLocation has
+// loaded, by name. time.LoadLocation reads and parses the zoneinfo data on
+// every call, and a TZID is resolved again on every GetStartAt, GetEndAt and
+// serialized TZID parameter. A loaded *time.Location does not change, so it
+// can be shared. Failed loads are not stored.
+var (
+	loadedLocationsMu sync.RWMutex
+	loadedLocations   = map[string]*time.Location{}
+)
+
+// maxLoadedLocations bounds loadedLocations. The tz database has a few hundred
+// names, but time.LoadLocation also loads spellings such as "Europe//Berlin",
+// so a calendar from an untrusted source could otherwise grow the map without
+// limit. Names past the bound are loaded on each call, as before.
+const maxLoadedLocations = 1000
+
+// loadLocation is time.LoadLocation, reusing locations it has already loaded.
+func loadLocation(name string) (*time.Location, error) {
+	if name == "Local" {
+		// time.LoadLocation("Local") returns time.Local, which a program may reassign.
+		return time.LoadLocation(name)
+	}
+	loadedLocationsMu.RLock()
+	loc, ok := loadedLocations[name]
+	loadedLocationsMu.RUnlock()
+	if ok {
+		return loc, nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	loadedLocationsMu.Lock()
+	if len(loadedLocations) < maxLoadedLocations {
+		loadedLocations[name] = loc
+	}
+	loadedLocationsMu.Unlock()
+	return loc, nil
 }
