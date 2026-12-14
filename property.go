@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -315,7 +314,7 @@ func serializeTZIDValue(serialConfig *SerializationConfiguration, key, value str
 	if !ParameterTzid.Matches(key) {
 		return value
 	}
-	loc, err := time.LoadLocation(value)
+	loc, err := loadLocation(value)
 	if err != nil {
 		return value
 	}
