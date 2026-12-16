@@ -1446,6 +1446,7 @@ type Calendar struct {
 	unknownComponentHandler         UnknownComponentHandler
 	propertyParser                  PropertyParser
 	timezoneMapper                  TimezoneMapper
+	resolveVTimezones               bool
 	fallbackLocation                *time.Location
 	parameterCodec                  ParameterValueCodec
 	ambiguityPolicy                 AmbiguityPolicy
@@ -2343,6 +2344,9 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
+	}
+	if c.resolveVTimezones {
+		c.timezoneMapper = c.vtimezoneMapper(c.timezoneMapper)
 	}
 	if !hasCustomParser && (c.parameterCodec != nil || c.ambiguityPolicy != AmbiguityPreferCanonical || c.parameterResolver != nil) {
 		codec := c.parameterCodec

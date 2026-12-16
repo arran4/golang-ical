@@ -490,6 +490,18 @@ tv, err := event.GetTemporalProperty(ics.ComponentPropertyDtStart)
 
 Use `SetStartAtInLocation`, `SetEndAtInLocation`, `SetDueAtInLocation`, `SetStartAtFloating`, `SetEndAtFloating`, and `SetDueAtFloating` when you want explicit `TZID` or floating output instead of the legacy UTC setters.
 
+### TZIDs defined by the calendar's own VTIMEZONE
+
+A `TZID` is resolved with `time.LoadLocation`, so a name that is not an IANA zone (for example a custom or localised Outlook name) fails with `unknown time zone`. `WithWindowsTimezoneMapping()` handles Windows zone names. For any other name, `WithVTimezoneResolution()` falls back to the calendar's own `VTIMEZONE` with that `TZID`:
+
+```go
+cal, err := ics.ParseCalendarWithOptions(r, ics.WithVTimezoneResolution())
+if err != nil { /* handle error */ }
+start, err := cal.Events()[0].GetStartAt() // DTSTART;TZID=Custom Berlin:... resolves via its VTIMEZONE
+```
+
+IANA names and configured mappers are still tried first, and the stored properties are not changed. `(*VTimezone).Location()` performs the same conversion directly. Limitations: the current yearly `STANDARD`/`DAYLIGHT` rules are applied to all dates (earlier historical observances are not modelled), and rules without a POSIX TZ equivalent, such as `BYSETPOS`, return `ErrUnsupportedVTimezone` instead of a guessed offset.
+
 ## Checking event intervals
 
 Evaluate event intervals and occupancy using RFC 5545 §3.6.1 half-open `[Start, End)` semantics:
