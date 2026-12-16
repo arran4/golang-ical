@@ -301,8 +301,7 @@ func (o *vtimezoneObservance) abbreviation() string {
 	if len(o.name) >= 3 && len(o.name) <= 16 {
 		ok := true
 		for i := 0; i < len(o.name); i++ {
-			c := o.name[i]
-			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '-') {
+			if !isPosixNameChar(o.name[i]) {
 				ok = false
 				break
 			}
@@ -322,6 +321,15 @@ func (o *vtimezoneObservance) abbreviation() string {
 		s += fmt.Sprintf("%02d", secs%60)
 	}
 	return s
+}
+
+// isPosixNameChar reports whether c may appear in a quoted POSIX TZ name.
+func isPosixNameChar(c byte) bool {
+	switch {
+	case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '+', c == '-':
+		return true
+	}
+	return false
 }
 
 // posixOffset writes a UTC offset in POSIX TZ form, where positive means west
