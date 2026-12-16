@@ -119,6 +119,10 @@ var (
 	ErrOutOfLines = errors.New("ran out of lines")
 	// ErrComponentNestingTooDeep reports that nested components exceeded the maximum allowed depth.
 	ErrComponentNestingTooDeep = errors.New("component nesting too deep")
+	// ErrUnsupportedVTimezone reports a VTIMEZONE that cannot be converted to a
+	// *time.Location, for example because its observance rules have no POSIX TZ
+	// equivalent or a required property is missing.
+	ErrUnsupportedVTimezone = errors.New("unsupported VTIMEZONE")
 	// ErrorPropertyNotFound is retained for compatibility with older callers.
 	ErrorPropertyNotFound = ErrPropertyNotFound
 
