@@ -1016,6 +1016,61 @@ func SetGeo[T GeoType](c SetPropertyOwner, lat T, lng T, params ...PropertyParam
 	c.SetProperty(ComponentPropertyGeo, fmt.Sprintf("%v;%v", lat, lng), params...)
 }
 
+// GetPropertyOwner is implemented by components whose properties can be read,
+// such as *VEvent and *VTodo.
+type GetPropertyOwner interface {
+	GetProperty(componentProperty ComponentProperty) *IANAProperty
+}
+
+// GetGeo is the reverse of SetGeo: it reads the GEO property (RFC 5545
+// section 3.8.1.6) of c as latitude and longitude in degrees.
+//
+// The value must be two decimal numbers separated by a semicolon, with the
+// latitude in [-90, 90] and the longitude in [-180, 180]; surrounding spaces
+// are ignored. A missing property returns an error wrapping
+// ErrPropertyNotFound, and any other value an error wrapping ErrInvalidGeo.
+// The stored property is not changed.
+func GetGeo(c GetPropertyOwner) (lat float64, lng float64, err error) {
+	if c == nil {
+		return 0, 0, fmt.Errorf("%w: %s", ErrPropertyNotFound, ComponentPropertyGeo)
+	}
+	prop := c.GetProperty(ComponentPropertyGeo)
+	if prop == nil {
+		return 0, 0, fmt.Errorf("%w: %s", ErrPropertyNotFound, ComponentPropertyGeo)
+	}
+	return parseGeoValue(prop.Value)
+}
+
+// parseGeoValue parses a GEO value "lat;lng".
+func parseGeoValue(value string) (float64, float64, error) {
+	latText, lngText, ok := strings.Cut(value, ";")
+	if !ok {
+		return 0, 0, fmt.Errorf("%w: %q: expected latitude;longitude", ErrInvalidGeo, value)
+	}
+	lat, err := parseGeoCoordinate(latText, 90)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %q: latitude: %v", ErrInvalidGeo, value, err)
+	}
+	lng, err := parseGeoCoordinate(lngText, 180)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w: %q: longitude: %v", ErrInvalidGeo, value, err)
+	}
+	return lat, lng, nil
+}
+
+// parseGeoCoordinate parses one GEO float and checks it is within ±limit.
+// NaN and infinities, which strconv.ParseFloat accepts, are rejected.
+func parseGeoCoordinate(s string, limit float64) (float64, error) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0, err
+	}
+	if !(f >= -limit && f <= limit) {
+		return 0, fmt.Errorf("%v is outside [-%v, %v]", f, limit, limit)
+	}
+	return f, nil
+}
+
 // SetURL sets the URL property as defined in RFC 5545 section 3.8.4.6.
 // The URL points to additional information about the component.
 func (cb *ComponentBase) SetURL(s string, params ...PropertyParameter) {
@@ -1251,6 +1306,13 @@ func (event *VEvent) SetGeo(lat interface{}, lng interface{}, params ...Property
 	event.setGeo(lat, lng, params...)
 }
 
+// GetGeo is the reverse of SetGeo: it returns the latitude and longitude
+// stored in the event's GEO property (RFC 5545 section 3.8.1.6). See the
+// package-level GetGeo for the accepted format and errors.
+func (event *VEvent) GetGeo() (lat float64, lng float64, err error) {
+	return GetGeo(event)
+}
+
 func (event *VEvent) SetPriority(p int, params ...PropertyParameter) {
 	event.setPriority(p, params...)
 }
@@ -1379,6 +1441,13 @@ func (todo *VTodo) SetPercentComplete(p int, params ...PropertyParameter) {
 // SetGeo sets the geo property
 func (todo *VTodo) SetGeo(lat interface{}, lng interface{}, params ...PropertyParameter) {
 	todo.setGeo(lat, lng, params...)
+}
+
+// GetGeo is the reverse of SetGeo: it returns the latitude and longitude
+// stored in the to-do's GEO property (RFC 5545 section 3.8.1.6). See the
+// package-level GetGeo for the accepted format and errors.
+func (todo *VTodo) GetGeo() (lat float64, lng float64, err error) {
+	return GetGeo(todo)
 }
 
 func (todo *VTodo) SetPriority(p int, params ...PropertyParameter) {

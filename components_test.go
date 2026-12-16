@@ -117,6 +117,100 @@ func TestSetGeo(t *testing.T) {
 	})
 }
 
+func TestGetGeoReversesSetGeo(t *testing.T) {
+	e := NewEvent("geo-event")
+	e.SetGeo(52.520008, 13.404954)
+	lat, lng, err := e.GetGeo()
+	if err != nil || lat != 52.520008 || lng != 13.404954 {
+		t.Errorf("VEvent.GetGeo() = %v, %v, %v; want 52.520008, 13.404954, nil", lat, lng, err)
+	}
+
+	todo := NewTodo("geo-todo")
+	SetGeo(todo, -33.8688, 151.2093)
+	lat, lng, err = todo.GetGeo()
+	if err != nil || lat != -33.8688 || lng != 151.2093 {
+		t.Errorf("VTodo.GetGeo() = %v, %v, %v; want -33.8688, 151.2093, nil", lat, lng, err)
+	}
+
+	SetGeo(e, "37.386013", "-122.082932")
+	lat, lng, err = GetGeo(e)
+	if err != nil || lat != 37.386013 || lng != -122.082932 {
+		t.Errorf("GetGeo() after string SetGeo = %v, %v, %v; want 37.386013, -122.082932, nil", lat, lng, err)
+	}
+}
+
+func TestGetGeoParsedRoundTrip(t *testing.T) {
+	// RFC 5545 section 3.8.1.6 example, with spaces some producers add.
+	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//T//EN\r\n" +
+		"BEGIN:VEVENT\r\nUID:geo@example.com\r\nDTSTAMP:20260101T000000Z\r\nGEO:37.386013;-122.082932\r\nEND:VEVENT\r\n" +
+		"BEGIN:VTODO\r\nUID:geo-todo@example.com\r\nDTSTAMP:20260101T000000Z\r\nGEO: 0 ; 0 \r\nEND:VTODO\r\n" +
+		"END:VCALENDAR\r\n"
+	cal, err := ParseCalendar(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := cal.Serialize()
+
+	lat, lng, err := cal.Events()[0].GetGeo()
+	if err != nil || lat != 37.386013 || lng != -122.082932 {
+		t.Errorf("event GetGeo() = %v, %v, %v; want 37.386013, -122.082932, nil", lat, lng, err)
+	}
+	lat, lng, err = cal.Todos()[0].GetGeo()
+	if err != nil || lat != 0 || lng != 0 {
+		t.Errorf("todo GetGeo() = %v, %v, %v; want 0, 0, nil", lat, lng, err)
+	}
+	if after := cal.Serialize(); after != before {
+		t.Errorf("GetGeo changed the serialization:\n%s\nwant:\n%s", after, before)
+	}
+
+	// Writing the values back with SetGeo gives the same coordinates again.
+	out := NewCalendar()
+	out.AddEvent("copy").SetGeo(37.386013, -122.082932)
+	again, err := ParseCalendar(strings.NewReader(out.Serialize()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lat, lng, err = again.Events()[0].GetGeo()
+	if err != nil || lat != 37.386013 || lng != -122.082932 {
+		t.Errorf("after SetGeo round trip = %v, %v, %v; want 37.386013, -122.082932, nil", lat, lng, err)
+	}
+}
+
+func TestGetGeoErrors(t *testing.T) {
+	if _, _, err := NewEvent("no-geo").GetGeo(); !errors.Is(err, ErrPropertyNotFound) {
+		t.Errorf("missing GEO: err = %v; want ErrPropertyNotFound", err)
+	}
+	if _, _, err := GetGeo(nil); !errors.Is(err, ErrPropertyNotFound) {
+		t.Errorf("nil component: err = %v; want ErrPropertyNotFound", err)
+	}
+	for _, value := range []string{
+		"",
+		"52.52",
+		"52.52,13.40", // comma instead of semicolon
+		"north;13.40",
+		"52.52;",
+		"91;0",
+		"0;180.5",
+		"-90.0001;0",
+		"NaN;0",
+		"0;Inf",
+		"52.52;13.40;7",
+	} {
+		e := NewEvent("bad-geo")
+		e.SetProperty(ComponentPropertyGeo, value)
+		if lat, lng, err := e.GetGeo(); !errors.Is(err, ErrInvalidGeo) {
+			t.Errorf("GEO %q = %v, %v, %v; want ErrInvalidGeo", value, lat, lng, err)
+		}
+	}
+	for _, value := range []string{"90;180", "-90;-180", "+1.5;-0"} {
+		e := NewEvent("edge-geo")
+		e.SetProperty(ComponentPropertyGeo, value)
+		if _, _, err := e.GetGeo(); err != nil {
+			t.Errorf("GEO %q: %v; want it accepted", value, err)
+		}
+	}
+}
+
 func TestSetAllDay(t *testing.T) {
 	date, _ := time.Parse(time.RFC822, time.RFC822)
 

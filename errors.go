@@ -119,6 +119,9 @@ var (
 	ErrOutOfLines = errors.New("ran out of lines")
 	// ErrComponentNestingTooDeep reports that nested components exceeded the maximum allowed depth.
 	ErrComponentNestingTooDeep = errors.New("component nesting too deep")
+	// ErrInvalidGeo reports a GEO property value that is not a valid
+	// "latitude;longitude" pair (RFC 5545 section 3.8.1.6).
+	ErrInvalidGeo = errors.New("invalid GEO value")
 	// ErrorPropertyNotFound is retained for compatibility with older callers.
 	ErrorPropertyNotFound = ErrPropertyNotFound
 
