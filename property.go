@@ -4,9 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/url"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -501,16 +499,6 @@ type IANAProperty struct {
 	BaseProperty
 }
 
-var propertyValueTextReg *regexp.Regexp
-
-func init() {
-	var err error
-	propertyValueTextReg, err = regexp.Compile("^.*")
-	if err != nil {
-		log.Panicf("Failed to build regex: %v", err)
-	}
-}
-
 func isIanaTokenChar(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
 }
@@ -780,11 +768,11 @@ func parsePropertyParamValueWithCodec(s string, p int, codec ParameterValueCodec
 }
 
 func parsePropertyValueWithPolicy(r *BaseProperty, contentLine string, p int, policy AmbiguityPolicy, resolver ParameterResolver) (*BaseProperty, error) {
-	tokenPos := propertyValueTextReg.FindIndex([]byte(contentLine[p:]))
-	if tokenPos == nil {
-		return nil, nil
+	val := contentLine[p:]
+	if nl := strings.IndexByte(val, '\n'); nl >= 0 {
+		val = val[:nl]
 	}
-	r.Value = contentLine[p : p+tokenPos[1]]
+	r.Value = val
 	vt, err := resolveValueType(r.ICalParameters, r.IANAToken, policy, resolver)
 	if err != nil {
 		return nil, err
@@ -819,6 +807,9 @@ var textEscaper = strings.NewReplacer(
 // backward compatibility; use ToTextWithOptions for control-character
 // sanitization or CR/CRLF normalization.
 func ToText(s string) string {
+	if !strings.ContainsAny(s, "\\\n;,") {
+		return s
+	}
 	return textEscaper.Replace(s)
 }
 
@@ -833,5 +824,8 @@ var textUnescaper = strings.NewReplacer(
 // FromText decodes backslash, comma, semicolon and newline escapes (including
 // uppercase N) in TEXT values. Unrecognized escape sequences are left unchanged.
 func FromText(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
 	return textUnescaper.Replace(s)
 }
