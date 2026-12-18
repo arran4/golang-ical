@@ -501,23 +501,31 @@ type IANAProperty struct {
 	BaseProperty
 }
 
-var (
-	propertyIanaTokenReg *regexp.Regexp
-	propertyParamNameReg *regexp.Regexp
-	propertyValueTextReg *regexp.Regexp
-)
+var propertyValueTextReg *regexp.Regexp
 
 func init() {
 	var err error
-	propertyIanaTokenReg, err = regexp.Compile("[A-Za-z0-9-]{1,}")
-	if err != nil {
-		log.Panicf("Failed to build regex: %v", err)
-	}
-	propertyParamNameReg = propertyIanaTokenReg
 	propertyValueTextReg, err = regexp.Compile("^.*")
 	if err != nil {
 		log.Panicf("Failed to build regex: %v", err)
 	}
+}
+
+func isIanaTokenChar(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+func findIanaToken(s string) (start, end int, ok bool) {
+	for i := 0; i < len(s); i++ {
+		if isIanaTokenChar(s[i]) {
+			j := i + 1
+			for j < len(s) && isIanaTokenChar(s[j]) {
+				j++
+			}
+			return i, j, true
+		}
+	}
+	return 0, 0, false
 }
 
 // ContentLine is a single iCalendar line including any parameters and value.
@@ -633,28 +641,28 @@ func parseProperty(contentLine ContentLine) (*BaseProperty, error) {
 }
 
 func parsePropertyWithOptions(contentLine ContentLine, codec ParameterValueCodec, policy AmbiguityPolicy, resolver ParameterResolver) (*BaseProperty, error) {
-	r := &BaseProperty{
-		ICalParameters: map[string][]string{},
-	}
-	tokenPos := propertyIanaTokenReg.FindIndex([]byte(contentLine))
-	if tokenPos == nil {
+	line := string(contentLine)
+	tokenStart, tokenEnd, ok := findIanaToken(line)
+	if !ok {
 		return nil, fmt.Errorf("invalid property token in %q", contentLine)
 	}
-	p := 0
-	r.IANAToken = string(contentLine[p+tokenPos[0] : p+tokenPos[1]])
-	p += tokenPos[1]
+	r := &BaseProperty{
+		IANAToken:      line[tokenStart:tokenEnd],
+		ICalParameters: map[string][]string{},
+	}
+	p := tokenEnd
 	for {
-		if p >= len(contentLine) {
+		if p >= len(line) {
 			return nil, fmt.Errorf("unexpected end of property %s", r.IANAToken)
 		}
-		switch rune(contentLine[p]) {
+		switch line[p] {
 		case ':':
-			return parsePropertyValueWithPolicy(r, string(contentLine), p+1, policy, resolver)
+			return parsePropertyValueWithPolicy(r, line, p+1, policy, resolver)
 		case ';':
 			var np int
 			var err error
 			t := r.IANAToken
-			r, np, err = parsePropertyParamWithCodec(r, string(contentLine), p+1, codec)
+			r, np, err = parsePropertyParamWithCodec(r, line, p+1, codec)
 			if err != nil {
 				return nil, fmt.Errorf("%w %s: %w", ErrParsingProperty, t, err)
 			}
@@ -663,23 +671,23 @@ func parsePropertyWithOptions(contentLine ContentLine, codec ParameterValueCodec
 			}
 			p = np
 		default:
-			return nil, fmt.Errorf("parsing property %s: unexpected character %q", r.IANAToken, contentLine[p])
+			return nil, fmt.Errorf("parsing property %s: unexpected character %q", r.IANAToken, line[p])
 		}
 	}
 }
 
 func parsePropertyParamWithCodec(r *BaseProperty, contentLine string, p int, codec ParameterValueCodec) (*BaseProperty, int, error) {
-	tokenPos := propertyParamNameReg.FindIndex([]byte(contentLine[p:]))
-	if tokenPos == nil {
+	_, tokenEnd, ok := findIanaToken(contentLine[p:])
+	if !ok {
 		return nil, p, nil
 	}
 	k, v := "", ""
-	k = string(contentLine[p : p+tokenPos[1]])
-	p += tokenPos[1]
+	k = contentLine[p : p+tokenEnd]
+	p += tokenEnd
 	if p >= len(contentLine) {
 		return nil, p, fmt.Errorf("%w for %s in %s", ErrMissingPropertyParamOperator, k, r.IANAToken)
 	}
-	switch rune(contentLine[p]) {
+	switch contentLine[p] {
 	case '=':
 		p += 1
 	default:
@@ -698,7 +706,7 @@ func parsePropertyParamWithCodec(r *BaseProperty, contentLine string, p int, cod
 		if p >= len(contentLine) {
 			return nil, p, fmt.Errorf("%w %s", ErrUnexpectedEndOfProperty, r.IANAToken)
 		}
-		switch rune(contentLine[p]) {
+		switch contentLine[p] {
 		case ',':
 			p += 1
 		default:
