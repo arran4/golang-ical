@@ -207,11 +207,17 @@ func resolveLocalWallClock(year int, month time.Month, day, hour, minute, second
 	}
 	t := time.Date(year, month, day, hour, minute, second, 0, loc)
 
-	// Spring-forward gap: Go's time.Date shifts backward into the pre-transition offset.
+	// Spring-forward gap: time.Date uses the offset from one side of the transition, without
+	// saying which. If it moved the clock forward, it already used the pre-transition offset.
+	// If it moved the clock backward, t is before the transition and carries that offset.
 	if t.Year() != year || t.Month() != month || t.Day() != day ||
 		t.Hour() != hour || t.Minute() != minute || t.Second() != second {
-		_, preOffset := t.Zone()
-		return time.Date(year, month, day, hour, minute, second, 0, time.FixedZone("", preOffset)).In(loc)
+		_, offset := t.Zone()
+		shown := t.Add(time.Duration(offset) * time.Second)
+		if shown.After(time.Date(year, month, day, hour, minute, second, 0, time.UTC)) {
+			return t
+		}
+		return time.Date(year, month, day, hour, minute, second, 0, time.FixedZone("", offset)).In(loc)
 	}
 
 	// Fall-back fold: check whether an earlier UTC instant maps to the exact same wall clock.
