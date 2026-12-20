@@ -199,6 +199,21 @@ func TestDSTWallClockResolutionAndSetTemporalValidation(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, time.Date(2025, 3, 9, 7, 30, 0, 0, time.UTC), gotGap.UTC())
 
+	// The same rule applies at and east of UTC, where time.Date picks the other side of the gap.
+	for _, tt := range []struct {
+		tzid, value string
+		want        time.Time
+	}{
+		{"Europe/London", "20250330T013000", time.Date(2025, 3, 30, 1, 30, 0, 0, time.UTC)},
+		{"Europe/Berlin", "20250330T023000", time.Date(2025, 3, 30, 1, 30, 0, 0, time.UTC)},
+		{"Australia/Sydney", "20251005T023000", time.Date(2025, 10, 4, 16, 30, 0, 0, time.UTC)},
+	} {
+		ev.SetProperty(ComponentPropertyDtStart, tt.value, WithTZID(tt.tzid))
+		gotGap, err = ev.GetStartAt()
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, gotGap.UTC(), tt.tzid)
+	}
+
 	// Fall-back fold: 2025-11-02 01:30 occurs twice; RFC 5545 §3.3.5 selects the first occurrence (EDT = -04:00 -> 05:30Z).
 	ev.SetProperty(ComponentPropertyDtStart, "20251102T013000", WithTZID("America/New_York"))
 	gotFold, err := ev.GetStartAt()
