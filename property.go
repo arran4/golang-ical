@@ -787,13 +787,14 @@ func parsePropertyValueWithPolicy(r *BaseProperty, contentLine string, p int, po
 	return r, nil
 }
 
-// isTextList reports whether the property's value is a comma-separated list
-// of TEXT values. Unescaping such a value would merge the separating commas
+// isTextList reports whether the property's value is a list of separated TEXT
+// values. Unescaping such a value would merge the separating commas
 // with escaped commas inside the values, so it is kept in its escaped form.
+// The same goes for the semicolons between the fields of REQUEST-STATUS.
 func (bp *BaseProperty) isTextList() bool {
 	// Property names are case-insensitive (RFC 5545 section 3.1).
 	switch Property(upperASCIIToken(bp.IANAToken)) {
-	case PropertyCategories, PropertyResources:
+	case PropertyCategories, PropertyResources, PropertyRequestStatus:
 		return true
 	}
 	return false

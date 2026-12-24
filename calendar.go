@@ -442,8 +442,12 @@ const (
 	//     e.SetProperty(ComponentPropertyContact, "mailto:hr@example.com")
 	ComponentPropertyContact = ComponentProperty(PropertyContact)
 	// ComponentPropertyRequestStatus maps to REQUEST-STATUS (RFC 5545 section 3.8.8.3).
-	// Its fields are separated by semicolons. The current generic TEXT serializer
-	// escapes semicolons, so structured serialization remains to be implemented.
+	// Its fields are separated by semicolons, so the value is kept in its escaped
+	// form: escape the text of a field with ToText.
+	// There is no dedicated helper for this property.
+	// Example without the helper:
+	//
+	//     e.AddProperty(ComponentPropertyRequestStatus, "3.1;"+ToText("Invalid value")+";"+ToText("DTSTART:96-Apr-01"))
 	ComponentPropertyRequestStatus = ComponentProperty(PropertyRequestStatus)
 	// ComponentPropertyRDate is kept for backward compatibility and is
 	// equivalent to ComponentPropertyRdate.
@@ -998,7 +1002,7 @@ const (
 	//
 	PropertyLastModified Property = "LAST-MODIFIED"
 	// PropertyRequestStatus conveys a scheduling request result (RFC 5545 section
-	// 3.8.8.3). See ComponentPropertyRequestStatus for the current serialization limitation.
+	// 3.8.8.3). See ComponentPropertyRequestStatus for the form of its value.
 	PropertyRequestStatus Property = "REQUEST-STATUS" // TEXT
 	// PropertyName names the calendar (RFC 7986 section 5.1).
 	// SetName also writes X-WR-CALNAME for compatibility.
