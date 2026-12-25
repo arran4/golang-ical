@@ -1124,6 +1124,33 @@ func TestCategoriesAndResourcesKeepTheirValues(t *testing.T) {
 	assert.Contains(t, out, "RESOURCES:Easel\\, large\r\n")
 }
 
+func TestRequestStatusKeepsItsFields(t *testing.T) {
+	lines := []string{
+		"REQUEST-STATUS:2.0;Success",
+		"REQUEST-STATUS:3.1;Invalid property value;DTSTART:96-Apr-01",
+		"REQUEST-STATUS;LANGUAGE=en:2.8;Success\\, repeating event ignored;RRULE:FREQ=WEEKLY\\;INTERVAL=2",
+		"request-status:3.7;Invalid calendar user;ATTENDEE:mailto:a@example.com",
+	}
+	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20240101T000000Z\r\n" +
+		strings.Join(lines, "\r\n") + "\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	for _, op := range []SerializationOption{nil, WithStandardsSerialization()} {
+		cal, err := ParseCalendar(strings.NewReader(input))
+		require.NoError(t, err)
+		ops := []any{WithNewLineWindows, WithLineLength(200)}
+		if op != nil {
+			ops = append(ops, op)
+		}
+		out := cal.Serialize(ops...)
+		for _, line := range lines {
+			assert.Contains(t, out, "\r\n"+line+"\r\n")
+		}
+	}
+
+	cal := NewCalendar()
+	cal.AddEvent("2").AddProperty(ComponentPropertyRequestStatus, "3.1;"+ToText("Invalid value; ignored"))
+	assert.Contains(t, cal.Serialize(WithNewLineWindows), "REQUEST-STATUS:3.1;Invalid value\\; ignored\r\n")
+}
+
 func TestCalendarColorIntegration(t *testing.T) {
 	tests := []struct {
 		name      string
