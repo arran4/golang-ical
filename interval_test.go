@@ -81,6 +81,23 @@ func TestEventIntervalAndContains(t *testing.T) {
 	}
 }
 
+func TestIntervalDurationDuringRepeatedHour(t *testing.T) {
+	event := NewEvent("fold")
+	event.SetProperty(ComponentPropertyDtStart, "20251026T023000", WithTZID("Europe/Berlin"))
+	event.SetProperty(ComponentPropertyDuration, "PT30M")
+
+	// RFC 5545 §3.3.5 selects the first 02:30 (CEST). The event ends
+	// when the clocks turn back to 02:00 (CET).
+	iv, err := event.Interval()
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2025, 10, 26, 0, 30, 0, 0, time.UTC), iv.Start.UTC())
+	assert.Equal(t, time.Date(2025, 10, 26, 1, 0, 0, 0, time.UTC), iv.End.UTC())
+
+	during, err := event.IsDuring(time.Date(2025, 10, 26, 1, 15, 0, 0, time.UTC))
+	require.NoError(t, err)
+	assert.False(t, during)
+}
+
 func TestIsDuringRecurrenceLevels2And3(t *testing.T) {
 	ny, err := time.LoadLocation("America/New_York")
 	require.NoError(t, err)
