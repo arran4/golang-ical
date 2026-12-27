@@ -116,6 +116,20 @@ func TestParseDurationOverflowAndDST(t *testing.T) {
 	assert.True(t, end.Equal(want), "got %v, want %v", end, want)
 }
 
+func TestDurationAddToRepeatedHour(t *testing.T) {
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+
+	// Both 00:30 UTC and 01:30 UTC are 02:30 in Berlin on this date.
+	for _, hour := range []int{0, 1} {
+		start := time.Date(2025, 10, 26, hour, 30, 0, 0, time.UTC).In(berlin)
+		for _, clock := range []time.Duration{-time.Minute, 0, 30 * time.Minute} {
+			end := Duration{Clock: clock}.AddTo(start)
+			assert.Equal(t, clock, end.Sub(start), "start %v", start)
+		}
+	}
+}
+
 func TestComponentDurationSettersAndGetters(t *testing.T) {
 	event := NewEvent("dur-test")
 

@@ -33,7 +33,12 @@ func WithReplaceEnd(replace bool) ReplaceEndOption {
 // AddTo applies the duration to t in RFC-compatible order (calendar days first,
 // then elapsed clock duration).
 func (d Duration) AddTo(t time.Time) time.Time {
-	return t.AddDate(0, 0, d.Days).Add(d.Clock)
+	// Even AddDate(0, 0, 0) can select the other occurrence of a repeated
+	// local time when the clocks go back.
+	if d.Days != 0 {
+		t = t.AddDate(0, 0, d.Days)
+	}
+	return t.Add(d.Clock)
 }
 
 // Validate checks that Duration does not mix positive and negative signs or
