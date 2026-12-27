@@ -1390,18 +1390,29 @@ func (todo *VTodo) SetResources(r string, params ...PropertyParameter) {
 }
 
 // SetDuration adjusts DUE from DTSTART, or DTSTART from DUE, on a VTODO.
+// A DATE boundary produces a DATE boundary, as RFC 5545 section 3.8.2.3 requires
+// DUE and DTSTART to have the same value type.
 // It does not write DURATION and returns an error if neither boundary is usable.
 func (todo *VTodo) SetDuration(d time.Duration) error {
 	t, err := todo.GetStartAt()
 	if err == nil {
-		todo.SetDueAt(t.Add(d))
-		return nil
-	} else {
-		t, err = todo.GetDueAt()
-		if err == nil {
-			todo.SetStartAt(t.Add(-d))
-			return nil
+		v, _ := todo.GetProperty(ComponentPropertyDtStart).parameterValue(ParameterValue)
+		if equalASCIIToken(v, string(ValueDataTypeDate)) {
+			todo.SetAllDayDueAt(t.Add(d))
+		} else {
+			todo.SetDueAt(t.Add(d))
 		}
+		return nil
+	}
+	t, err = todo.GetDueAt()
+	if err == nil {
+		v, _ := todo.GetProperty(ComponentPropertyDue).parameterValue(ParameterValue)
+		if equalASCIIToken(v, string(ValueDataTypeDate)) {
+			todo.SetAllDayStartAt(t.Add(-d))
+		} else {
+			todo.SetStartAt(t.Add(-d))
+		}
+		return nil
 	}
 	return errors.New("start or end not yet defined")
 }
