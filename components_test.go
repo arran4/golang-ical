@@ -179,6 +179,55 @@ END:VEVENT
 	}
 }
 
+func TestVTodoSetDurationAllDay(t *testing.T) {
+	date := time.Date(2006, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	testCases := []struct {
+		name   string
+		start  time.Time
+		due    time.Time
+		output string
+	}{
+		{
+			name:  "from start",
+			start: date,
+			output: `BEGIN:VTODO
+UID:test-allday
+DTSTART;VALUE=DATE:20060102
+DUE;VALUE=DATE:20060103
+END:VTODO
+`,
+		},
+		{
+			name: "from due",
+			due:  date,
+			output: `BEGIN:VTODO
+UID:test-allday
+DUE;VALUE=DATE:20060102
+DTSTART;VALUE=DATE:20060101
+END:VTODO
+`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			todo := NewTodo("test-allday")
+			if !tc.start.IsZero() {
+				todo.SetAllDayStartAt(tc.start)
+			}
+			if !tc.due.IsZero() {
+				todo.SetAllDayDueAt(tc.due)
+			}
+			require.NoError(t, todo.SetDuration(24*time.Hour))
+
+			text := strings.ReplaceAll(todo.Serialize(defaultSerializationOptions()), "\r\n", "\n")
+
+			assert.Equal(t, tc.output, text)
+		})
+	}
+}
+
 func TestGetLastModifiedAt(t *testing.T) {
 	e := NewEvent("test-last-modified")
 	lastModified := time.Unix(123456789, 0)
