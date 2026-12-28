@@ -2131,6 +2131,9 @@ func ParseCalendarFromUrl(url string, opts ...any) (*Calendar, error) {
 			parseOpts = append(parseOpts, opt)
 		case FallbackLocationOption:
 			parseOpts = append(parseOpts, opt)
+		case ParameterCodecOption, ParameterValueCodec, AmbiguityPolicy, ParameterResolver,
+			func(Parameter, map[string][]string) (string, []string, error):
+			parseOpts = append(parseOpts, opt)
 		default:
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}

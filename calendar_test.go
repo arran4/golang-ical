@@ -1013,6 +1013,44 @@ func TestNewCalendarWithOptions_InvalidOptionType(t *testing.T) {
 	}
 }
 
+func TestParseCalendarFromUrl_ParserOptions(t *testing.T) {
+	const input = "BEGIN:VCALENDAR\r\n" +
+		"VERSION:2.0\r\n" +
+		"BEGIN:VEVENT\r\n" +
+		"UID:1\r\n" +
+		"ORGANIZER;CN=\"Joe ^'Boss^'\":mailto:joe@example.com\r\n" +
+		"END:VEVENT\r\n" +
+		"END:VCALENDAR\r\n"
+	resolver := func(param Parameter, candidates map[string][]string) (string, []string, error) {
+		return string(param), candidates[string(param)], nil
+	}
+
+	for name, tc := range map[string]struct {
+		option any
+		cn     string
+	}{
+		"parameter codec option": {WithRFC6868Parameters(true), `Joe "Boss"`},
+		"parameter codec":        {RFC6868ParameterCodec{}, `Joe "Boss"`},
+		"ambiguity policy":       {AmbiguityReject, "Joe ^'Boss^'"},
+		"parameter resolver":     {ParameterResolver(resolver), "Joe ^'Boss^'"},
+		"resolver func":          {resolver, "Joe ^'Boss^'"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cal, err := ParseCalendarFromUrl("https://example.com", &MockHttpClient{
+				Response: &http.Response{
+					StatusCode: 200,
+					Body:       io.NopCloser(strings.NewReader(input)),
+				},
+			}, tc.option)
+			require.NoError(t, err)
+			require.Len(t, cal.Events(), 1)
+			organizer := cal.Events()[0].GetProperty(ComponentPropertyOrganizer)
+			require.NotNil(t, organizer)
+			assert.Equal(t, []string{tc.cn}, organizer.ICalParameters["CN"])
+		})
+	}
+}
+
 func TestParseCalendarFromUrl_InvalidOptionType(t *testing.T) {
 	_, err := ParseCalendarFromUrl("https://example.com", 42)
 	if assert.Error(t, err) {
