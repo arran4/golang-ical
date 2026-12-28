@@ -2166,6 +2166,10 @@ func parseCalendarFromHttpRequest(client HttpClientLike, request *http.Request, 
 			err = fmt.Errorf("http request close: %w", derr)
 		}
 	}(resp.Body)
+	// A custom HttpClientLike may leave StatusCode unset.
+	if resp.StatusCode != 0 && (resp.StatusCode < 200 || resp.StatusCode > 299) {
+		return nil, fmt.Errorf("http request: unexpected status %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
 	var cal *Calendar
 	cal, err = ParseCalendarWithOptions(resp.Body, opts...)
 	// This allows the defer func to change the error

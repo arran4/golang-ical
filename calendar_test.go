@@ -1013,6 +1013,22 @@ func TestNewCalendarWithOptions_InvalidOptionType(t *testing.T) {
 	}
 }
 
+func TestParseCalendarFromUrl_ErrorStatus(t *testing.T) {
+	for _, status := range []int{http.StatusNotModified, http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			cal, err := ParseCalendarFromUrl("https://example.com", &MockHttpClient{
+				Response: &http.Response{
+					StatusCode: status,
+					Body:       io.NopCloser(strings.NewReader("")),
+				},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), http.StatusText(status))
+			assert.Nil(t, cal)
+		})
+	}
+}
+
 func TestParseCalendarFromUrl_InvalidOptionType(t *testing.T) {
 	_, err := ParseCalendarFromUrl("https://example.com", 42)
 	if assert.Error(t, err) {
