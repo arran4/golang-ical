@@ -44,6 +44,13 @@ func TestDurationMethodsAndFormatting(t *testing.T) {
 			wantTD:  26 * time.Hour,
 		},
 		{
+			name:    "hours and seconds keep zero minutes",
+			dur:     Duration{Clock: time.Hour + 5*time.Second},
+			wantStr: "PT1H0M5S",
+			wantClk: true,
+			wantTD:  time.Hour + 5*time.Second,
+		},
+		{
 			name:    "negative minutes",
 			dur:     Duration{Clock: -15 * time.Minute},
 			wantStr: "-PT15M",
