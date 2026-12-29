@@ -14,12 +14,14 @@ type TimezoneSerializationMapper func(*time.Location) (string, bool)
 
 // windowsToIANA maps Windows timezone names to their IANA equivalents.
 // Source: Unicode CLDR common/supplemental/windowsZones.xml
-// https://github.com/unicode-org/cldr/blob/master/common/supplemental/windowsZones.xml
+// https://github.com/unicode-org/cldr/blob/release-49/common/supplemental/windowsZones.xml
+// "Kamchatka Standard Time" is no longer listed there and is kept for older files.
 var windowsToIANA = map[string]string{
 	"AUS Central Standard Time":       "Australia/Darwin",
 	"AUS Eastern Standard Time":       "Australia/Sydney",
 	"Afghanistan Standard Time":       "Asia/Kabul",
 	"Alaskan Standard Time":           "America/Anchorage",
+	"Alberta Standard Time":           "America/Edmonton",
 	"Aleutian Standard Time":          "America/Adak",
 	"Altai Standard Time":             "Asia/Barnaul",
 	"Arab Standard Time":              "Asia/Riyadh",
@@ -35,12 +37,13 @@ var windowsToIANA = map[string]string{
 	"Bangladesh Standard Time":        "Asia/Dhaka",
 	"Belarus Standard Time":           "Europe/Minsk",
 	"Bougainville Standard Time":      "Pacific/Bougainville",
+	"British Columbia Standard Time":  "America/Vancouver",
 	"Canada Central Standard Time":    "America/Regina",
 	"Cape Verde Standard Time":        "Atlantic/Cape_Verde",
 	"Caucasus Standard Time":          "Asia/Yerevan",
 	"Cen. Australia Standard Time":    "Australia/Adelaide",
 	"Central America Standard Time":   "America/Guatemala",
-	"Central Asia Standard Time":      "Asia/Almaty",
+	"Central Asia Standard Time":      "Asia/Bishkek",
 	"Central Brazilian Standard Time": "America/Cuiaba",
 	"Central Europe Standard Time":    "Europe/Budapest",
 	"Central European Standard Time":  "Europe/Warsaw",
@@ -53,7 +56,7 @@ var windowsToIANA = map[string]string{
 	"Dateline Standard Time":          "Etc/GMT+12",
 	"E. Africa Standard Time":         "Africa/Nairobi",
 	"E. Australia Standard Time":      "Australia/Brisbane",
-	"E. Europe Standard Time":         "Asia/Nicosia",
+	"E. Europe Standard Time":         "Europe/Chisinau",
 	"E. South America Standard Time":  "America/Sao_Paulo",
 	"Easter Island Standard Time":     "Pacific/Easter",
 	"Eastern Standard Time":           "America/New_York",
@@ -81,13 +84,14 @@ var windowsToIANA = map[string]string{
 	"Lord Howe Standard Time":         "Australia/Lord_Howe",
 	"Magadan Standard Time":           "Asia/Magadan",
 	"Magallanes Standard Time":        "America/Punta_Arenas",
+	"Manitoba Standard Time":          "America/Winnipeg",
 	"Marquesas Standard Time":         "Pacific/Marquesas",
 	"Mauritius Standard Time":         "Indian/Mauritius",
 	"Middle East Standard Time":       "Asia/Beirut",
 	"Montevideo Standard Time":        "America/Montevideo",
 	"Morocco Standard Time":           "Africa/Casablanca",
 	"Mountain Standard Time":          "America/Denver",
-	"Mountain Standard Time (Mexico)": "America/Chihuahua",
+	"Mountain Standard Time (Mexico)": "America/Mazatlan",
 	"Myanmar Standard Time":           "Asia/Rangoon",
 	"N. Central Asia Standard Time":   "Asia/Novosibirsk",
 	"Namibia Standard Time":           "Africa/Windhoek",
@@ -104,6 +108,7 @@ var windowsToIANA = map[string]string{
 	"Pacific Standard Time (Mexico)":  "America/Tijuana",
 	"Pakistan Standard Time":          "Asia/Karachi",
 	"Paraguay Standard Time":          "America/Asuncion",
+	"Qyzylorda Standard Time":         "Asia/Qyzylorda",
 	"Romance Standard Time":           "Europe/Paris",
 	"Russia Time Zone 10":             "Asia/Srednekolymsk",
 	"Russia Time Zone 11":             "Asia/Kamchatka",
@@ -142,8 +147,10 @@ var windowsToIANA = map[string]string{
 	"UTC-08":                          "Etc/GMT+8",
 	"UTC-09":                          "Etc/GMT+9",
 	"UTC-11":                          "Etc/GMT+11",
+	"Ulaanbaatar Standard Time":       "Asia/Ulaanbaatar",
 	"Venezuela Standard Time":         "America/Caracas",
 	"Vladivostok Standard Time":       "Asia/Vladivostok",
+	"Volgograd Standard Time":         "Europe/Volgograd",
 	"W. Australia Standard Time":      "Australia/Perth",
 	"W. Central Africa Standard Time": "Africa/Lagos",
 	"W. Europe Standard Time":         "Europe/Berlin",
@@ -152,6 +159,7 @@ var windowsToIANA = map[string]string{
 	"West Bank Standard Time":         "Asia/Hebron",
 	"West Pacific Standard Time":      "Pacific/Port_Moresby",
 	"Yakutsk Standard Time":           "Asia/Yakutsk",
+	"Yukon Standard Time":             "America/Whitehorse",
 }
 
 var ianaToWindows = func() map[string]string {
@@ -161,6 +169,13 @@ var ianaToWindows = func() map[string]string {
 			r[iana] = windows
 		}
 	}
+	// Two Windows names share this zone. Always write the current one.
+	r["Asia/Kamchatka"] = "Russia Time Zone 11"
+	// These zones are not the default zone of any Windows name, but CLDR lists
+	// them as members of the following ones.
+	r["America/Chihuahua"] = "Central Standard Time (Mexico)"
+	r["Asia/Almaty"] = "West Asia Standard Time"
+	r["Asia/Nicosia"] = "GTB Standard Time"
 	return r
 }()
 

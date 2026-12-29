@@ -147,3 +147,66 @@ func TestSerializeTimezoneMapping(t *testing.T) {
 		t.Fatalf("expected DTSTART TZID parameter to serialize as Windows timezone, got %q", serialized)
 	}
 }
+
+func TestWindowsTimezoneToIANA_CurrentCLDR(t *testing.T) {
+	for windows, iana := range map[string]string{
+		"Alberta Standard Time":           "America/Edmonton",
+		"British Columbia Standard Time":  "America/Vancouver",
+		"Central Asia Standard Time":      "Asia/Bishkek",
+		"E. Europe Standard Time":         "Europe/Chisinau",
+		"Kamchatka Standard Time":         "Asia/Kamchatka",
+		"Manitoba Standard Time":          "America/Winnipeg",
+		"Mountain Standard Time (Mexico)": "America/Mazatlan",
+		"Qyzylorda Standard Time":         "Asia/Qyzylorda",
+		"Ulaanbaatar Standard Time":       "Asia/Ulaanbaatar",
+		"Volgograd Standard Time":         "Europe/Volgograd",
+		"Yukon Standard Time":             "America/Whitehorse",
+	} {
+		loc := WindowsTimezoneToIANA(windows)
+		if loc == nil {
+			t.Errorf("%s: no location", windows)
+			continue
+		}
+		if loc.String() != iana {
+			t.Errorf("%s: got %s, want %s", windows, loc, iana)
+		}
+	}
+}
+
+func TestParseTimeValue_WindowsTZIDCurrentOffset(t *testing.T) {
+	for _, tt := range []struct {
+		tzid string
+		want time.Time
+	}{
+		// UTC-7 all year. Chihuahua itself moved to UTC-6 in October 2022.
+		{"Mountain Standard Time (Mexico)", time.Date(2026, 1, 15, 16, 0, 0, 0, time.UTC)},
+		// UTC+6 all year. Almaty itself moved to UTC+5 in March 2024.
+		{"Central Asia Standard Time", time.Date(2026, 1, 15, 3, 0, 0, 0, time.UTC)},
+	} {
+		got, err := parseTimeValue("20260115T090000", map[string][]string{"TZID": {tt.tzid}}, false, TimezoneMapper(WindowsTimezoneToIANA))
+		if err != nil {
+			t.Errorf("%s: %v", tt.tzid, err)
+			continue
+		}
+		if !got.Equal(tt.want) {
+			t.Errorf("%s: got %v, want %v", tt.tzid, got.UTC(), tt.want)
+		}
+	}
+}
+
+func TestIANAToWindowsTimezone_Members(t *testing.T) {
+	for iana, windows := range map[string]string{
+		"America/Chihuahua": "Central Standard Time (Mexico)",
+		"Asia/Almaty":       "West Asia Standard Time",
+		"Asia/Kamchatka":    "Russia Time Zone 11",
+		"Asia/Nicosia":      "GTB Standard Time",
+	} {
+		loc, err := time.LoadLocation(iana)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := IANAToWindowsTimezone(loc); !ok || got != windows {
+			t.Errorf("%s: got %q, want %q", iana, got, windows)
+		}
+	}
+}
