@@ -175,7 +175,8 @@ func (d Duration) String() string {
 			b.WriteString(strconv.FormatInt(int64(hours), 10))
 			b.WriteByte('H')
 		}
-		if mins != 0 {
+		// RFC 5545 §3.3.6 does not allow skipping minutes between hours and seconds.
+		if mins != 0 || (hours != 0 && secs != 0) {
 			b.WriteString(strconv.FormatInt(int64(mins), 10))
 			b.WriteByte('M')
 		}
