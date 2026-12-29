@@ -1164,10 +1164,12 @@ func (cb *ComponentBase) Attendees() []*Attendee {
 	return r
 }
 
+// Id returns the UID, or an empty string if there is none. Parsing has already
+// decoded the TEXT escapes of the stored value.
 func (cb *ComponentBase) Id() string {
 	p := cb.GetProperty(ComponentPropertyUniqueId)
 	if p != nil {
-		return FromText(p.Value)
+		return p.Value
 	}
 	return ""
 }
