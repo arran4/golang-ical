@@ -74,14 +74,15 @@ func (d CivilDate) AddDays(days int) CivilDate {
 	return CivilDate{Year: t.Year(), Month: t.Month(), Day: t.Day()}
 }
 
-// ResolveTime projects the civil date to midnight in the resolved fallback
+// ResolveTime projects the civil date to its first instant (midnight, unless a
+// time zone transition skips it) in the resolved fallback
 // location (per-call fallback -> component fallback -> calendar fallback -> time.Local).
 func (d CivilDate) ResolveTime(ops ...any) (time.Time, error) {
 	cfg, err := parseTemporalOptions(ops...)
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Date(d.Year, d.Month, d.Day, 0, 0, 0, 0, cfg.effectiveFallback()), nil
+	return startOfDay(d.Year, d.Month, d.Day, cfg.effectiveFallback()), nil
 }
 
 // FloatingDateTime represents an RFC 5545 §3.3.5 Form #1 floating DATE-TIME
@@ -227,6 +228,28 @@ func resolveLocalWallClock(year int, month time.Month, day, hour, minute, second
 	}
 
 	return t
+}
+
+// parseDateInLocation returns the first instant of a YYYYMMDD date in loc.
+func parseDateInLocation(date string, loc *time.Location) (time.Time, error) {
+	t, err := time.ParseInLocation(icalDateFormatLocal, date, time.UTC)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return startOfDay(t.Year(), t.Month(), t.Day(), loc), nil
+}
+
+// startOfDay returns midnight of a date in loc, or the first instant after the
+// transition if clocks skip midnight that day.
+func startOfDay(year int, month time.Month, day int, loc *time.Location) time.Time {
+	// Normalize values such as 31 April first.
+	year, month, day = time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(year, month, day, 0, 0, 0, 0, loc)
+	if t.Day() == day && (t.Hour() != 0 || t.Minute() != 0 || t.Second() != 0) {
+		// time.Date already moved a skipped midnight forward into the day.
+		return t
+	}
+	return resolveLocalWallClock(year, month, day, 0, 0, 0, loc)
 }
 
 type temporalOptions struct {
@@ -480,9 +503,9 @@ func parseTimeValue(timeVal string, params map[string][]string, expectAllDay boo
 				return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
 			}
 			if propLoc == nil {
-				return time.ParseInLocation(icalDateFormatLocal, dateStr, fallback)
+				return parseDateInLocation(dateStr, fallback)
 			}
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
+			return parseDateInLocation(dateStr, propLoc)
 		}
 		return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButUnsupportedAllDayTimeStamp, timeVal)
 	}
@@ -507,9 +530,9 @@ func parseTimeValue(timeVal string, params map[string][]string, expectAllDay boo
 		return time.ParseInLocation(icalDateFormatUtc, dateStr+"Z", time.UTC)
 	case grp1len > 0 && grp3len == 0 && tOrZGrp == "" && zGrp == "":
 		if propLoc == nil {
-			return time.ParseInLocation(icalDateFormatLocal, dateStr, fallback)
+			return parseDateInLocation(dateStr, fallback)
 		}
-		return time.ParseInLocation(icalDateFormatLocal, dateStr, propLoc)
+		return parseDateInLocation(dateStr, propLoc)
 	}
 
 	return time.Time{}, fmt.Errorf("%w, got '%s'", ErrTimeValueMatchedButNotSupported, timeVal)
