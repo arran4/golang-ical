@@ -187,6 +187,12 @@ func (event *VEvent) resolveBaseInterval(ops ...any) (EventInterval, TemporalVal
 			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: DATE DTSTART cannot use DURATION with time components", ErrInvalidEventInterval)
 		}
 		end := dur.AddTo(start)
+		if startIsDate {
+			end, err = startCD.AddDays(dur.Days).ResolveTime(merged...)
+			if err != nil {
+				return EventInterval{}, nil, nil, false, 0, err
+			}
+		}
 		if !end.After(start) {
 			return EventInterval{}, nil, nil, false, 0, fmt.Errorf("%w: computed end (%v) must be after DTSTART (%v)", ErrInvalidEventInterval, end, start)
 		}
@@ -384,29 +390,37 @@ func (event *VEvent) resolveEffectiveOccurrences(cfg intervalOptions) ([]resolve
 				return nil, fmt.Errorf("%w: RDATE period end (%v) must be after start (%v)", ErrInvalidEventInterval, occEnd, occStart)
 			}
 		default:
+			// addDays works on the date where possible, so that a day without
+			// midnight does not move the end.
+			addDays := func(days int) (time.Time, error) {
+				if cd, ok := rv.TemporalStart().(CivilDate); ok {
+					return cd.AddDays(days).ResolveTime(resolvedTemporalOps...)
+				}
+				return occStart.AddDate(0, 0, days), nil
+			}
 			switch {
 			case baseDur != nil:
 				if rv.AllDay() && baseDur.HasClock() {
 					return nil, fmt.Errorf("%w: DATE RDATE cannot use DURATION with time components", ErrInvalidEventInterval)
 				}
-				occEnd = baseDur.AddTo(occStart)
+				if rv.AllDay() {
+					occEnd, err = addDays(baseDur.Days)
+				} else {
+					occEnd = baseDur.AddTo(occStart)
+				}
 			case hasExplicitEnd:
 				if base.AllDay && rv.AllDay() {
-					occEnd = occStart.AddDate(0, 0, baseAllDayDays)
+					occEnd, err = addDays(baseAllDayDays)
 				} else {
 					occEnd = occStart.Add(baseClockDuration)
 				}
 			case rv.AllDay():
-				if cd, ok := rv.TemporalStart().(CivilDate); ok {
-					occEnd, err = cd.AddDays(1).ResolveTime(resolvedTemporalOps...)
-					if err != nil {
-						return nil, err
-					}
-				} else {
-					occEnd = occStart.AddDate(0, 0, 1)
-				}
+				occEnd, err = addDays(1)
 			default:
 				occEnd = occStart
+			}
+			if err != nil {
+				return nil, err
 			}
 		}
 

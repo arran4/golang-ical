@@ -752,3 +752,53 @@ func TestIntervalStrictRecurrenceDateOptionPrecedence(t *testing.T) {
 	_, err = event.IsDuring(base, ops...)
 	assert.ErrorIs(t, err, ErrInvalidValueType)
 }
+
+func TestAllDayIntervalsNextToDayWithoutMidnight(t *testing.T) {
+	loc, err := time.LoadLocation("America/Santiago")
+	require.NoError(t, err)
+	at := func(day, hour, minute int) time.Time { return time.Date(2024, 9, day, hour, minute, 0, 0, loc) }
+
+	date := WithValue("DATE")
+	for name, setLength := range map[string]func(*VEvent, string){
+		"DTEND":    func(e *VEvent, end string) { e.SetProperty(ComponentPropertyDtEnd, end, date) },
+		"DURATION": func(e *VEvent, _ string) { require.NoError(t, e.SetDurationStr("P1D")) },
+		"default":  func(*VEvent, string) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// 7 September ends at 24:00, when 8 September starts at 01:00.
+			before := NewEvent("before")
+			before.SetProperty(ComponentPropertyDtStart, "20240907", date)
+			setLength(before, "20240908")
+			// 8 September ends at midnight, although it starts at 01:00.
+			on := NewEvent("on")
+			on.SetProperty(ComponentPropertyDtStart, "20240908", date)
+			setLength(on, "20240909")
+			// The same two days as additional dates.
+			extra := NewEvent("extra")
+			extra.SetProperty(ComponentPropertyDtStart, "20240901", date)
+			setLength(extra, "20240902")
+
+			for _, rdate := range []bool{false, true} {
+				beforeEvent, onEvent := before, on
+				if rdate {
+					extra.SetProperty(ComponentPropertyRdate, "20240907", date)
+					beforeEvent = extra
+				}
+				for point, want := range map[time.Time]bool{at(7, 23, 30): true, at(8, 1, 0): false} {
+					got, err := beforeEvent.IsDuring(point, loc)
+					require.NoError(t, err)
+					assert.Equal(t, want, got, "7 September at %v, rdate %v", point, rdate)
+				}
+				if rdate {
+					extra.SetProperty(ComponentPropertyRdate, "20240908", date)
+					onEvent = extra
+				}
+				for point, want := range map[time.Time]bool{at(7, 23, 30): false, at(8, 1, 0): true, at(8, 23, 30): true, at(9, 0, 0): false} {
+					got, err := onEvent.IsDuring(point, loc)
+					require.NoError(t, err)
+					assert.Equal(t, want, got, "8 September at %v, rdate %v", point, rdate)
+				}
+			}
+		})
+	}
+}

@@ -441,3 +441,43 @@ func TestTimezoneFallbackPreservesMapperForRecurrence(t *testing.T) {
 		})
 	}
 }
+
+func TestDateWithoutMidnight(t *testing.T) {
+	for _, tt := range []struct {
+		zone string
+		date CivilDate
+		want string
+	}{
+		{"America/Santiago", CivilDate{2024, 9, 8}, "2024-09-08T01:00:00-03:00"},
+		{"America/Havana", CivilDate{2024, 3, 10}, "2024-03-10T01:00:00-04:00"},
+		{"Asia/Beirut", CivilDate{2024, 3, 31}, "2024-03-31T01:00:00+03:00"},
+		{"America/Havana", CivilDate{2024, 11, 3}, "2024-11-03T00:00:00-04:00"}, // midnight occurs twice
+		{"Europe/Berlin", CivilDate{2024, 3, 31}, "2024-03-31T00:00:00+01:00"},
+	} {
+		t.Run(tt.zone+" "+tt.date.String(), func(t *testing.T) {
+			loc, err := time.LoadLocation(tt.zone)
+			require.NoError(t, err)
+			event := NewEvent("date")
+			event.SetProperty(ComponentPropertyDtStart, tt.date.String(), WithValue("DATE"))
+			for name, get := range map[string]func(...any) (time.Time, error){
+				"GetStartAt":       event.GetStartAtWithOptions,
+				"GetAllDayStartAt": event.GetAllDayStartAtWithOptions,
+				"ResolveTime":      tt.date.ResolveTime,
+			} {
+				got, err := get(loc)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, got.Format(time.RFC3339), name)
+			}
+		})
+	}
+}
+
+func TestCivilDateNormalizedBeforeSkippedMidnight(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Beirut")
+	require.NoError(t, err)
+	for _, date := range []CivilDate{{2024, 3, 31}, {2024, 4, 0}, {2024, 2, 60}} {
+		got, err := date.ResolveTime(loc)
+		require.NoError(t, err)
+		assert.Equal(t, "2024-03-31T01:00:00+03:00", got.Format(time.RFC3339), "%v", date)
+	}
+}
