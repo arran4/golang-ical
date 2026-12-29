@@ -1714,3 +1714,30 @@ func TestRFCRoundTripComprehensive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, time.Date(2025, 6, 2, 11, 0, 0, 0, time.UTC), end2)
 }
+
+func TestWithPropertyParser_KeptWithParameterOptions(t *testing.T) {
+	input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:1\r\nbroken line\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+	parsers := map[string]any{
+		"option": WithPropertyParser(SkipPropertyParser),
+		"parser": PropertyParser(SkipPropertyParser),
+	}
+	others := map[string]any{
+		"codec":  WithRFC6868Parameters(true),
+		"policy": AmbiguityReject,
+		"resolver": ParameterResolver(func(param Parameter, candidates map[string][]string) (string, []string, error) {
+			return string(param), candidates[string(param)], nil
+		}),
+	}
+	for parserName, parser := range parsers {
+		for otherName, other := range others {
+			t.Run(parserName+" and "+otherName, func(t *testing.T) {
+				for _, opts := range [][]any{{parser, other}, {other, parser}} {
+					cal, err := ParseCalendarWithOptions(strings.NewReader(input), opts...)
+					if assert.NoError(t, err) {
+						assert.Len(t, cal.Events(), 1)
+					}
+				}
+			})
+		}
+	}
+}
