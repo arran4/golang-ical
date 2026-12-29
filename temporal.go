@@ -320,6 +320,16 @@ func parseTemporalOptions(ops ...any) (temporalOptions, error) {
 	return cfg, nil
 }
 
+// withoutLeapSecond replaces second 60 of a DATE-TIME (YYYYMMDDTHHMMSS[Z]) by
+// second 59. time.Time cannot represent leap seconds, and RFC 5545 section 3.3.12
+// asks for this reading in that case.
+func withoutLeapSecond(s string) string {
+	if (len(s) == 15 || len(s) == 16) && s[13:15] == "60" {
+		return s[:13] + "59" + s[15:]
+	}
+	return s
+}
+
 // ParseTemporalValue interprets prop into a typed TemporalValue (CivilDate,
 // FloatingDateTime, UTCDateTime, or ZonedDateTime) without mutating prop.
 func ParseTemporalValue(prop *BaseProperty, ops ...any) (TemporalValue, error) {
@@ -378,13 +388,13 @@ func parseTemporalValue(timeVal string, params map[string][]string, expectAllDay
 
 	switch {
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "Z":
-		t, err := time.ParseInLocation(icalTimestampFormatUtc, timeVal, time.UTC)
+		t, err := time.ParseInLocation(icalTimestampFormatUtc, withoutLeapSecond(timeVal), time.UTC)
 		if err != nil {
 			return nil, err
 		}
 		return UTCDateTime{Time: t}, nil
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "":
-		t, err := time.ParseInLocation(icalTimestampFormatLocal, timeVal, time.UTC)
+		t, err := time.ParseInLocation(icalTimestampFormatLocal, withoutLeapSecond(timeVal), time.UTC)
 		if err != nil {
 			return nil, err
 		}
@@ -489,13 +499,13 @@ func parseTimeValue(timeVal string, params map[string][]string, expectAllDay boo
 
 	switch {
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "Z":
-		return time.ParseInLocation(icalTimestampFormatUtc, timeVal, time.UTC)
+		return time.ParseInLocation(icalTimestampFormatUtc, withoutLeapSecond(timeVal), time.UTC)
 	case grp1len > 0 && grp3len > 0 && tOrZGrp == "T" && zGrp == "":
 		loc := fallback
 		if propLoc != nil {
 			loc = propLoc
 		}
-		parsed, err := time.ParseInLocation(icalTimestampFormatLocal, timeVal, time.UTC)
+		parsed, err := time.ParseInLocation(icalTimestampFormatLocal, withoutLeapSecond(timeVal), time.UTC)
 		if err != nil {
 			return time.Time{}, err
 		}
