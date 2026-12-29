@@ -62,6 +62,19 @@ END:VEVENT
 	}
 }
 
+func TestIdKeepsBackslashes(t *testing.T) {
+	const uid = `CORP\nina;a\,b`
+	assert.Equal(t, uid, NewEvent(uid).Id())
+
+	cal := NewCalendar()
+	cal.AddEvent(uid)
+	parsed, err := ParseCalendar(strings.NewReader(cal.Serialize()))
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Equal(t, uid, parsed.Events()[0].Id())
+}
+
 func TestSetGeo(t *testing.T) {
 	testCases := []struct {
 		name     string
