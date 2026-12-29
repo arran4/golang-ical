@@ -1,6 +1,8 @@
 package ics
 
 import (
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,4 +236,66 @@ func TestSetDurationPreservesTimezoneMapper(t *testing.T) {
 	if err != nil || !end.Equal(start.Add(time.Hour)) {
 		t.Errorf("GetEndAt = %v, %v; want %v", end, err, start.Add(time.Hour))
 	}
+}
+
+// rfc5545Duration is the RFC 5545 §3.3.6 dur-value grammar. Inside the time
+// part the units must be contiguous: H, HM, HMS, M, MS or S, but never H then S.
+var rfc5545Duration = regexp.MustCompile(`^[+-]?P(\d+W|\d+D(T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S))?|T(\d+H(\d+M(\d+S)?)?|\d+M(\d+S)?|\d+S))$`)
+
+func TestDurationStringHoursMinutesSeconds(t *testing.T) {
+	const h, m, s = time.Hour, time.Minute, time.Second
+	for _, tc := range []struct {
+		name string
+		dur  Duration
+		want string
+	}{
+		// Zero minutes between hours and seconds. Each of these was written
+		// without "0M", for example "PT1H5S".
+		{"hours and seconds", Duration{Clock: h + 5*s}, "PT1H0M5S"},
+		{"negative", Duration{Clock: -(h + 5*s)}, "-PT1H0M5S"},
+		{"with days", Duration{Days: 1, Clock: h + 5*s}, "P1DT1H0M5S"},
+		{"with whole weeks of days", Duration{Days: 7, Clock: h + 5*s}, "P7DT1H0M5S"},
+		{"more than a day of clock time", Duration{Clock: 25*h + s}, "PT25H0M1S"},
+		{"mixed signs", Duration{Days: 1, Clock: -(23*h - 5*s)}, "PT1H0M5S"},
+		{"fraction of a second dropped", Duration{Clock: h + 1500*time.Millisecond}, "PT1H0M1S"},
+
+		// Neighbouring cases, where no "0M" or "0S" must be added.
+		{"hours only", Duration{Clock: h}, "PT1H"},
+		{"hours and minutes", Duration{Clock: h + 5*m}, "PT1H5M"},
+		{"hours, minutes and seconds", Duration{Clock: h + 5*m + 5*s}, "PT1H5M5S"},
+		{"minutes only", Duration{Clock: 5 * m}, "PT5M"},
+		{"minutes and seconds", Duration{Clock: 5*m + 5*s}, "PT5M5S"},
+		{"seconds only", Duration{Clock: 5 * s}, "PT5S"},
+		{"days and seconds", Duration{Days: 1, Clock: 5 * s}, "P1DT5S"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.dur.String()
+			assert.Equal(t, tc.want, got)
+			assert.Regexp(t, rfc5545Duration, got)
+
+			parsed, err := ParseDuration(got)
+			require.NoError(t, err)
+			assert.Equal(t, tc.dur.TimeDuration().Truncate(s), parsed.TimeDuration())
+		})
+	}
+}
+
+func TestDurationHoursSecondsRoundTrip(t *testing.T) {
+	// The old form is still accepted when reading existing calendars.
+	old, err := ParseDuration("PT1H5S")
+	require.NoError(t, err)
+	assert.Equal(t, Duration{Clock: time.Hour + 5*time.Second}, old)
+
+	// The new form is what gets serialized, and it reads back unchanged.
+	cal := NewCalendar()
+	require.NoError(t, cal.AddEvent("duration").SetDurationValue(old))
+	out := cal.Serialize()
+	assert.Contains(t, out, "DURATION:PT1H0M5S")
+
+	reparsed, err := ParseCalendar(strings.NewReader(out))
+	require.NoError(t, err)
+	require.Len(t, reparsed.Events(), 1)
+	got, err := reparsed.Events()[0].GetDuration()
+	require.NoError(t, err)
+	assert.Equal(t, old, got)
 }
