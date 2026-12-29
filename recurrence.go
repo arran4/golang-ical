@@ -569,7 +569,7 @@ func validateRecurrenceRuleParts(
 }
 
 func parseStrictRecurrenceUntil(s string) (time.Time, bool, TemporalValue, error) {
-	upper := upperASCIIToken(s)
+	upper := withoutLeapSecond(upperASCIIToken(s))
 	if len(upper) == 8 {
 		t, err := time.ParseInLocation(icalDateFormatLocal, upper, time.UTC)
 		if err != nil {
@@ -960,10 +960,7 @@ func resolveRecurrenceUntil(rule *RecurrenceRule, originalUntil TemporalValue, c
 // which Go's time parser cannot represent.
 func recurrenceUntilWire(until TemporalValue) (string, error) {
 	wire := until.String()
-	check := upperASCIIToken(wire)
-	if (len(check) == 15 || len(check) == 16) && check[13:15] == "60" {
-		check = check[:13] + "59" + check[15:]
-	}
+	check := withoutLeapSecond(upperASCIIToken(wire))
 	if !timeStampVariations.MatchString(check) {
 		return "", fmt.Errorf("%w: %w: malformed UNTIL value %q", ErrInvalidRecurrenceRule, ErrInvalidValueType, wire)
 	}
@@ -1429,7 +1426,7 @@ func isValidFrequency(f Frequency) bool {
 }
 
 func parseRecurrenceTime(s string) (t time.Time, dateOnly bool, tv TemporalValue, err error) {
-	s = upperASCIIToken(s)
+	s = withoutLeapSecond(upperASCIIToken(s))
 	// Try datetime with UTC (20060102T150405Z)
 	if parsed, err := time.ParseInLocation(icalTimestampFormatUtc, s, time.UTC); err == nil {
 		return parsed, false, UTCDateTime{Time: parsed}, nil

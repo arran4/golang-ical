@@ -1237,3 +1237,11 @@ func TestFutureRecurrenceSpecification(t *testing.T) {
 		t.Skip("Native BYSETPOS and bounded RRULE expansion not yet implemented in PR #170")
 	})
 }
+
+func TestRecurrenceUntilLeapSecond(t *testing.T) {
+	const raw = "FREQ=DAILY;UNTIL=20161231T235960Z"
+	rule, err := ParseRecurrenceRule(raw)
+	require.NoError(t, err)
+	assert.True(t, rule.Until.Equal(time.Date(2016, 12, 31, 23, 59, 59, 0, time.UTC)))
+	assert.NoError(t, ValidateRecurrenceRuleString(raw))
+}

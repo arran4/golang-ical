@@ -70,6 +70,42 @@ func TestTemporalFallbackPrecedenceAndOptions(t *testing.T) {
 	assert.Empty(t, ev.GetProperty(ComponentPropertyDtStart).ICalParameters)
 }
 
+func TestLeapSecondReadAsSecond59(t *testing.T) {
+	utc := time.Date(2016, 12, 31, 23, 59, 59, 0, time.UTC)
+	for _, tt := range []struct {
+		line string
+		want time.Time
+	}{
+		{"DTSTART:20161231T235960Z", utc},
+		{"DTSTART:20161231T235960", utc},
+		{"DTSTART;TZID=Asia/Tokyo:20170101T085960", utc},
+	} {
+		t.Run(tt.line, func(t *testing.T) {
+			prop, err := ParseProperty(ContentLine(tt.line))
+			require.NoError(t, err)
+			event := NewEvent("leap")
+			event.Properties = append(event.Properties, IANAProperty{*prop})
+
+			got, err := event.GetStartAtWithOptions(time.UTC)
+			require.NoError(t, err)
+			assert.True(t, got.Equal(tt.want), "got %v", got)
+
+			value, err := event.GetTemporalProperty(ComponentPropertyDtStart)
+			require.NoError(t, err)
+			got, err = value.ResolveTime(time.UTC)
+			require.NoError(t, err)
+			assert.True(t, got.Equal(tt.want), "got %v", got)
+
+			assert.Contains(t, event.Serialize(defaultSerializationOptions()), tt.line, "stored text must stay as written")
+		})
+	}
+
+	for _, value := range []string{"20161231T235961Z", "20161231T236060Z"} {
+		_, err := parseTimeValue(value, nil, false)
+		assert.Error(t, err, value)
+	}
+}
+
 func TestTemporalNilFallbackValidation(t *testing.T) {
 	ev := NewEvent("nil-check")
 	ev.SetStartAtFloating(time.Date(2024, 6, 1, 9, 0, 0, 0, time.UTC))
