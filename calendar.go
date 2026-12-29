@@ -2582,7 +2582,8 @@ func NewCalendarStream(r io.Reader) *CalendarStream {
 // ReadLine reads the next unfolded content line from the stream.  Folding is
 // processed per RFC 5545 section 3.1 where any CRLF followed by a space or
 // horizontal tab is removed.  The returned ContentLine does not include the
-// terminating newline sequence.
+// terminating newline sequence.  The returned number is the 1-based input line
+// on which the content line starts, counting folded and blank lines.
 func (cs *CalendarStream) ReadLine() (*ContentLine, int, error) {
 	r := []byte{}
 	c := true
@@ -2591,6 +2592,13 @@ func (cs *CalendarStream) ReadLine() (*ContentLine, int, error) {
 	for c {
 		var b []byte
 		b, err = cs.b.ReadBytes('\n')
+		if len(b) > 0 {
+			cs.line++
+			if len(r) == 0 {
+				// Skip blank lines before the content line.
+				lineNo = cs.line
+			}
+		}
 		switch {
 		case len(b) == 0:
 			if err == nil {
@@ -2638,7 +2646,6 @@ func (cs *CalendarStream) ReadLine() (*ContentLine, int, error) {
 		return nil, lineNo, fmt.Errorf("readline: %w", err)
 	}
 	cl := ContentLine(r)
-	cs.line = lineNo
 	if err != nil {
 		err = fmt.Errorf("readline: %w", err)
 	}
