@@ -669,12 +669,13 @@ func (cb *ComponentBase) SetTemporalProperty(prop ComponentProperty, val Tempora
 // SetDuration adjusts DTEND using DTSTART when available, otherwise adjusts
 // DTSTART using DTEND. It does not write DURATION. An error is returned when
 // neither boundary can be read. Use SetDurationStr for writing DURATION.
+// For DATE boundaries d counts days of 24 hours, whatever the time zone.
 func (cb *ComponentBase) SetDuration(d time.Duration) error {
 	return cb.SetDurationWithParameters(d)
 }
 
 // SetDurationWithParameters is the same as SetDuration but passes params to the
-// appropriate setter.
+// appropriate setter. For DATE boundaries d counts days of 24 hours, too.
 func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...PropertyParameter) error {
 	startProp := cb.GetProperty(ComponentPropertyDtStart)
 	if startProp != nil {
@@ -682,7 +683,7 @@ func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...Pr
 		if err == nil {
 			v, _ := startProp.parameterValue(ParameterValue)
 			if equalASCIIToken(v, string(ValueDataTypeDate)) {
-				cb.SetAllDayEndAt(t.Add(d), params...)
+				cb.SetAllDayEndAt(dateInUTC(startProp, t).Add(d), params...)
 			} else {
 				cb.SetEndAt(t.Add(d), params...)
 			}
@@ -695,7 +696,7 @@ func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...Pr
 		if err == nil {
 			v, _ := endProp.parameterValue(ParameterValue)
 			if equalASCIIToken(v, string(ValueDataTypeDate)) {
-				cb.SetAllDayStartAt(t.Add(-d), params...)
+				cb.SetAllDayStartAt(dateInUTC(endProp, t).Add(-d), params...)
 			} else {
 				cb.SetStartAt(t.Add(-d), params...)
 			}
@@ -703,6 +704,15 @@ func (cb *ComponentBase) SetDurationWithParameters(d time.Duration, params ...Pr
 		}
 	}
 	return errors.New("start or end not yet defined")
+}
+
+// dateInUTC returns the DATE value of prop as midnight UTC, where every day has
+// 24 hours, or t if the value has another form.
+func dateInUTC(prop *IANAProperty, t time.Time) time.Time {
+	if date, err := time.ParseInLocation(icalDateFormatLocal, prop.Value, time.UTC); err == nil {
+		return date
+	}
+	return t
 }
 
 func (cb *ComponentBase) temporalOptions(ops ...any) []any {

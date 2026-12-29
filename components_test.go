@@ -1000,3 +1000,48 @@ func TestDateSetterRFC5545(t *testing.T) {
 		})
 	}
 }
+
+func TestSetDurationAllDayAcrossDST(t *testing.T) {
+	const day = 24 * time.Hour
+	for _, tt := range []struct {
+		zone, start, end string
+		duration         time.Duration
+	}{
+		{"Europe/Berlin", "20261025", "20261026", day},        // 25 hours long
+		{"Europe/Berlin", "20260329", "20260330", day},        // 23 hours long
+		{"Europe/Berlin", "20261024", "20261031", 7 * day},    // week with a 25-hour day
+		{"America/Santiago", "20260905", "20260906", day},     // ends on a day without midnight
+		{"America/Santiago", "20260906", "20260907", day},     // starts on a day without midnight
+		{"America/New_York", "20260601", "20260603", 2 * day}, // no transition
+	} {
+		loc, err := time.LoadLocation(tt.zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Run(tt.zone+" "+tt.start, func(t *testing.T) {
+			fromStart := NewEvent("start")
+			assert.NoError(t, fromStart.SetFallbackLocation(loc))
+			fromStart.SetProperty(ComponentPropertyDtStart, tt.start, WithValue(string(ValueDataTypeDate)))
+			assert.NoError(t, fromStart.SetDuration(tt.duration))
+			assert.Equal(t, tt.end, fromStart.GetProperty(ComponentPropertyDtEnd).Value)
+
+			fromEnd := NewEvent("end")
+			assert.NoError(t, fromEnd.SetFallbackLocation(loc))
+			fromEnd.SetProperty(ComponentPropertyDtEnd, tt.end, WithValue(string(ValueDataTypeDate)))
+			assert.NoError(t, fromEnd.SetDuration(tt.duration))
+			assert.Equal(t, tt.start, fromEnd.GetProperty(ComponentPropertyDtStart).Value)
+		})
+	}
+
+	t.Run("less than 24 hours is no full day", func(t *testing.T) {
+		loc, err := time.LoadLocation("Europe/Berlin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		event := NewEvent("short")
+		assert.NoError(t, event.SetFallbackLocation(loc))
+		event.SetProperty(ComponentPropertyDtStart, "20260329", WithValue(string(ValueDataTypeDate)))
+		assert.NoError(t, event.SetDuration(23*time.Hour))
+		assert.Equal(t, "20260329", event.GetProperty(ComponentPropertyDtEnd).Value)
+	})
+}
