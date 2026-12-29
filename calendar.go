@@ -2272,7 +2272,6 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		Components:         []Component{},
 		CalendarProperties: []CalendarProperty{},
 	}
-	hasCustomParser := false
 	for i, opt := range options {
 		switch opt := opt.(type) {
 		case CalendarOption:
@@ -2317,7 +2316,6 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		case PropertyParser:
 			if opt != nil {
 				c.propertyParser = opt
-				hasCustomParser = true
 			}
 		case UnknownComponentPropertyHandler:
 			if opt != nil {
@@ -2330,7 +2328,6 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 		case func(ContentLine) (*BaseProperty, error):
 			if opt != nil {
 				c.propertyParser = PropertyParser(opt)
-				hasCustomParser = true
 			}
 		case func(*ComponentBase, *BaseProperty) error:
 			if opt != nil {
@@ -2344,7 +2341,8 @@ func NewCalendarWithOptions(options ...any) (*Calendar, error) {
 			return nil, fmt.Errorf("%w %d: %T", ErrInvalidOpArg, i, opt)
 		}
 	}
-	if !hasCustomParser && (c.parameterCodec != nil || c.ambiguityPolicy != AmbiguityPreferCanonical || c.parameterResolver != nil) {
+	// A parser set by any option, WithPropertyParser included, takes precedence.
+	if c.propertyParser == nil && (c.parameterCodec != nil || c.ambiguityPolicy != AmbiguityPreferCanonical || c.parameterResolver != nil) {
 		codec := c.parameterCodec
 		policy := c.ambiguityPolicy
 		resolver := c.parameterResolver
