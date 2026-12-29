@@ -859,6 +859,27 @@ END:VCALENDAR
 	}
 }
 
+func TestParseCalendar_MalformedErrorLineCountsInputLines(t *testing.T) {
+	for name, tt := range map[string]struct {
+		before string
+		line   int
+	}{
+		"folded lines": {"SUMMARY:one\r\n two\r\n three\r\n", 7},
+		"blank lines":  {"\r\n\r\nSUMMARY:one\r\n\r\n", 8},
+		"plain":        {"SUMMARY:one\r\n", 5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input := "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n" + tt.before +
+				"X-BAD;under_score=\r\n val:value\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+			_, err := ParseCalendar(strings.NewReader(input))
+			var malformed *MalformedError
+			if assert.True(t, errors.As(err, &malformed)) {
+				assert.Equal(t, tt.line, malformed.Line)
+			}
+		})
+	}
+}
+
 func TestWithPropertyParser_NestedComponent(t *testing.T) {
 	// Parser override should propagate into nested components (e.g. VALARM inside VEVENT).
 	input := `BEGIN:VCALENDAR
